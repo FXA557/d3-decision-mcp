@@ -36,7 +36,7 @@ TOOL_DESCRIPTION = """d3-turbo 结构化决策判断（只输出概率与选项�
 何时不调用：要生成/解释/写作/改代码；图像定位框选、视频；外部事实核查（模型只看 input 里给的东西，须先把证据放进 input）；算术/多步推导（先算再判，可用 result_review 复核算完的结果）；输入估算 >6 万 tokens（先分段）；显而易见的判断。
 怎么读：predicate 看 verdict（yes≥0.75 / no≤0.25 / 中间 unsure）；choice 看 confidence（≥0.70 采纳 top1，0.40–0.70 看 top2）；score 看 normalized（0–1），confidence<0.50 仅参考排序。result_review 的 verdict：pass 通过 / likely_fail 倾向不通过（先核对 main_issue 并验证修正）/ fail 明确不通过（必须改）/ uncertain 拿不准（复核关键点，非判错）。所有内置 scenario（除 custom）都带 need_ask_user；should_decide 的 must_ask_user 仅在安全相关或拿不准时为 true。
 故障与降级：若返回 UPSTREAM_FAULT / RATE_LIMIT / 网络错误（上游故障、限流），不要修改 questions 格式反复重试——直接由你（主模型）自行判断完成任务，或稍后最多再试 1 次。
-阿里百炼备用通道（严格审批制）：默认只用科大接口。科大出现 UPSTREAM_FAULT / RATE_LIMIT / INPUT_TOO_LONG 时，若已配置 DASHSCOPE_API_KEY，本工具会返回 FALLBACK_APPROVAL_REQUIRED 和一次性审批单 fallback_approval_id（绝不自动切换、绝不外发数据）。此时你必须向用户说明：① 科大接口当前故障原因；② 拟改发阿里云百炼 decision-model（北京地域）执行本次判断，将外发多少字文本/几张图及预估费用；③ 征求用户明确同意。只有用户在对话中明确同意后，才能把原参数原样带上，并附加 fallback_approval_id + user_consent_quote（用户同意原话）重新调用；审批单 10 分钟有效、绑定本次输入哈希、用一次即作废，严禁未经用户同意自行填写或伪造。若用户主动要求直接用阿里百炼判断，传 request_aliyun=true 触发同样的审批确认。注意：阿里通道结果来自 decision-model 而非 d3-turbo，confidence 口径为阿里返回值，答案摘要会明确标注来源。
+阿里百炼备用通道（严格审批制）：默认只用科大接口。科大出现 UPSTREAM_FAULT / RATE_LIMIT / INPUT_TOO_LONG 时，若已配置备用通道密钥变量，本工具会返回 FALLBACK_APPROVAL_REQUIRED 和一次性审批单 fallback_approval_id（绝不自动切换、绝不外发数据）。此时你必须向用户说明：① 科大接口当前故障原因；② 拟改发阿里云百炼 decision-model（北京地域）执行本次判断，将外发多少字文本/几张图及预估费用；③ 征求用户明确同意。只有用户在对话中明确同意后，才能把原参数原样带上，并附加 fallback_approval_id + user_consent_quote（用户同意原话）重新调用；审批单 10 分钟有效、绑定本次输入哈希、用一次即作废，严禁未经用户同意自行填写或伪造。若用户主动要求直接用阿里百炼判断，传 request_aliyun=true 触发同样的审批确认。注意：阿里通道结果来自 decision-model 而非 d3-turbo，confidence 口径为阿里返回值，答案摘要会明确标注来源。
 使用协议：① d3 判否定（fail / likely_fail / dont_use_decision_model / do_not_call / flags / safety_risk=yes / cut_content=yes）时必须处理（修正或说明为何不采纳），不得静默忽略；② d3 判肯定/推荐（pass / use:xxx / call:xxx / next:cN）时，只要符合任务要求、逻辑自洽即可采纳，不要过度思考可行与合理，多思考其他可行的角度并补充理由；③ d3 不生成理由（只给概率与选项），解释理由由你写，不得说成「d3 因为…」；④ 置信度是概率不是正确率，高置信可采信、unsure 要复核或问用户；最终决定权在你。"""
 
 TOOL_INPUT_SCHEMA = {
@@ -384,9 +384,9 @@ def handle_call(arguments: dict) -> dict:
                 )
             r = _tool_error(e.code, e.message, e.hint, scenario)
             if e.code in ("UPSTREAM_FAULT", "RATE_LIMIT") and not bl.has_api_key():
-                # 补充一句：如果配置了 DASHSCOPE_API_KEY，还可以走阿里审批备用
+                # 补充一句：如果配置了 D3_FALLBACK_API_KEY，还可以走阿里审批备用
                 env2 = r["structuredContent"]["error"]
-                env2["hint"] = (env2.get("hint", "") + "（另：如配置了 DASHSCOPE_API_KEY，本工具还支持经你审批后切换阿里云百炼备用通道。）").strip()
+                env2["hint"] = (env2.get("hint", "") + "（另：如已配置备用通道密钥变量，本工具还支持经你审批后切换阿里云百炼备用通道。）").strip()
                 r["content"][0]["text"] = f"[{e.code}] {e.message}\n提示：{env2['hint']}"
             _audit_call(arguments, scenario, t0, r, questions_n, provider=provider)
             return r

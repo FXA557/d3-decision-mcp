@@ -5,7 +5,7 @@
 
 协议要点（来源：阿里云百炼官方文档 decision-model-api，2026-12-29 核对）:
   - POST {base_url}/systemone，默认 base_url = https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-  - Authorization: Bearer $DASHSCOPE_API_KEY（文档标准格式；BAILIAN_AUTH_BEARER=0 可改为不带 Bearer 兼容个别示例）
+  - Authorization: Bearer $D3_FALLBACK_API_KEY（文档标准格式；D3_FALLBACK_AUTH_BEARER=0 可改为不带 Bearer 兼容个别示例）
   - body: {model:"decision-model", state: str|obj, questions: {qid: {type, instructions, criteria?}}, image/images/assets?}
   - type: choice(criteria={value: desc}) / noul(返回 noul=P(yes)) / score(criteria=[从低到高描述])
   - 单次最多 16 题、最多 16 个图片 asset、单题最多 4 图；上下文上限 268,288 tokens；RPM 5000（北京）
@@ -68,7 +68,7 @@ def _reg_env(name: str) -> str | None:
     return None
 
 
-KEY_ENV_NAMES = ("DASHSCOPE_API_KEY", "ALIYUN_BAILIAN_API_KEY")
+KEY_ENV_NAMES = ("D3_FALLBACK_API_KEY",)
 
 
 def _clean_key(v: str | None) -> str | None:
@@ -89,8 +89,8 @@ def api_key() -> str:
             return k
     raise d3.D3Error(
         "AUTH",
-        "未找到阿里云百炼 API Key：DASHSCOPE_API_KEY / ALIYUN_BAILIAN_API_KEY 均未配置",
-        "请在 Windows 用户环境变量中设置 DASHSCOPE_API_KEY 或 ALIYUN_BAILIAN_API_KEY（无需把 Key 发到聊天里）",
+        "未找到备用通道 API Key：D3_FALLBACK_API_KEY 未配置",
+        "请在用户变量中设置 D3_FALLBACK_API_KEY（无需把 Key 发到聊天里）",
     )
 
 
@@ -103,16 +103,16 @@ def has_api_key() -> bool:
 
 
 def base_url() -> str:
-    b = os.environ.get("BAILIAN_BASE_URL")
+    b = os.environ.get("D3_FALLBACK_BASE_URL")
     if b:
         return b.rstrip("/")
-    ws = os.environ.get("BAILIAN_WORKSPACE_ID") or os.environ.get("DASHSCOPE_WORKSPACE_ID") or DEFAULT_WORKSPACE_ID
-    region_host = os.environ.get("BAILIAN_REGION_HOST") or "cn-beijing"
+    ws = os.environ.get("D3_FALLBACK_WORKSPACE_ID") or DEFAULT_WORKSPACE_ID
+    region_host = os.environ.get("D3_FALLBACK_REGION_HOST") or "cn-beijing"
     return f"https://{ws}.{region_host}.maas.aliyuncs.com/compatible-mode/v1"
 
 
 def endpoint_url() -> str:
-    return os.environ.get("BAILIAN_SYSTEMONE_URL") or (base_url() + "/systemone")
+    return os.environ.get("D3_FALLBACK_ENDPOINT") or (base_url() + "/systemone")
 
 
 def endpoint_host() -> str:
@@ -418,7 +418,7 @@ def _map_error(http_code: int, raw_body: str, retryable_flag: bool = False):
     where = f" (field={detail.get('field')}, error_code={err_code or code_field})" if detail else f" ({err_code or code_field})" if (err_code or code_field) else ""
 
     if http_code in (401, 403):
-        return d3.D3Error("AUTH", f"阿里云百炼鉴权失败 (HTTP {http_code}): {short}", "检查 DASHSCOPE_API_KEY / ALIYUN_BAILIAN_API_KEY 与业务空间权限")
+        return d3.D3Error("AUTH", f"阿里云百炼鉴权失败 (HTTP {http_code}): {short}", "检查 D3_FALLBACK_API_KEY / D3_FALLBACK_API_KEY 与业务空间权限")
     if http_code == 429:
         return d3.D3Error("RATE_LIMIT", f"阿里云百炼触发限流 (HTTP 429): {short}", "稍后重试")
     if err_code in _RETRYABLE_ERR_CODES or (retryable_flag and http_code >= 500):
@@ -430,7 +430,7 @@ def _map_error(http_code: int, raw_body: str, retryable_flag: bool = False):
 
 def _post_once(payload: dict, timeout: int) -> dict:
     key = api_key()
-    auth = ("Bearer " + key) if os.environ.get("BAILIAN_AUTH_BEARER", "1") != "0" else key
+    auth = ("Bearer " + key) if os.environ.get("D3_FALLBACK_AUTH_BEARER", "1") != "0" else key
     url = endpoint_url()
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     last_err = None
@@ -444,7 +444,7 @@ def _post_once(payload: dict, timeout: int) -> dict:
         except urllib.error.HTTPError as e:
             raw = e.read().decode("utf-8", "replace")
             # 若是鉴权 401 且当前用了 Bearer，而环境变量未显式指定，允许不带 Bearer 重试一次（兼容你给的 curl 写法）
-            if e.code == 401 and auth.startswith("Bearer ") and os.environ.get("BAILIAN_AUTH_BEARER") is None:
+            if e.code == 401 and auth.startswith("Bearer ") and os.environ.get("D3_FALLBACK_AUTH_BEARER") is None:
                 try:
                     req2 = urllib.request.Request(url, data=data, method="POST", headers={
                         "Content-Type": "application/json", "Authorization": key,

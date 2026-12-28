@@ -70,13 +70,13 @@ class D3Error(Exception):
 
 
 def api_key() -> str:
-    """优先 USTC_API_KEY，回退 USTC_LLM_API_KEY（二者在用户机器上同值）。"""
-    key = os.environ.get("USTC_API_KEY") or os.environ.get("USTC_LLM_API_KEY")
+    """从通用配置变量读取主通道 API Key。"""
+    key = os.environ.get("D3_API_KEY")
     if not key:
         raise D3Error(
             "AUTH",
-            "未找到 API Key：环境变量 USTC_API_KEY 与 USTC_LLM_API_KEY 均为空",
-            "在 ~/.workbuddy/mcp.json 的该 server 条目 env 里注入 USTC_API_KEY，或设置系统环境变量",
+            "未找到 API Key：主通道密钥变量为空",
+            "在客户端 MCP 配置的该 server 条目中注入主通道密钥变量，或设置系统变量",
         )
     return key
 
@@ -129,7 +129,7 @@ def _map_http_error(code: int, msg: str) -> D3Error:
     low = (msg or "").lower()
     msg_clean = " ".join((msg or "").split()) or f"HTTP {code}（网关返回空错误正文）"
     if code == 401:
-        return D3Error("AUTH", "鉴权失败：API Key 无效或过期", "检查 USTC_API_KEY 是否正确")
+        return D3Error("AUTH", "鉴权失败：API Key 无效或过期", "检查 D3_API_KEY 是否正确")
     if code == 404:
         # 2026-12-29 实测：/v1/decisions 后端路由下线时代理返回 404 空正文；与 questions 格式无关
         return D3Error("UPSTREAM_FAULT", f"决策接口 /v1/decisions 返回 404（后端模型路由暂不可用，非参数格式问题）: {msg_clean[:160]}", UPSTREAM_FAULT_HINT)
@@ -200,7 +200,7 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
         "questions": questions,
     }
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    url = os.environ.get("D3_DECISIONS_URL", DEFAULT_URL)
+    url = os.environ.get("D3_PRIMARY_URL", DEFAULT_URL)
     key = api_key()
 
     last = ""

@@ -59,13 +59,11 @@ def check_all(live: bool = False, live_aliyun: bool = False) -> dict:
         add("外部模板库 templates.json", "fail", str(e))
 
     # 3. API Key（只报来源变量名，绝不打印 key 值）
-    has_ustc = bool(os.environ.get("USTC_API_KEY"))
-    has_ustc_llm = bool(os.environ.get("USTC_LLM_API_KEY"))
-    if has_ustc or has_ustc_llm:
-        src = "USTC_API_KEY" if has_ustc else "USTC_LLM_API_KEY"
-        add("API Key 环境变量", "ok", f"来自 {src}（长度 {len(os.environ.get(src))}，未打印明文）")
+    primary_key = os.environ.get("D3_API_KEY")
+    if primary_key:
+        add("主通道 API Key 变量", "ok", f"已配置（长度 {len(primary_key)}，未打印明文）")
     else:
-        add("API Key 环境变量", "fail", "USTC_API_KEY 与 USTC_LLM_API_KEY 均不在当前进程环境中；若 MCP 能调通则说明它由 WorkBuddy 环境继承")
+        add("主通道 API Key 变量", "fail", "主通道密钥变量不在当前进程环境中；若 MCP 能调通则说明它由客户端环境继承")
 
     # 4. MCP 注册
     try:
@@ -114,9 +112,9 @@ def check_all(live: bool = False, live_aliyun: bool = False) -> dict:
 
     # 7. 阿里备用通道配置（只查 Key 是否存在与域名，绝不主动发阿里请求，除非显式传 live_aliyun）
     if bl.has_api_key():
-        add("阿里备用 Key（DASHSCOPE_API_KEY / ALIYUN_BAILIAN_API_KEY）", "ok", f"已配置（长度 {len(bl.api_key())}，未打印明文；环境或注册表读取）")
+        add("阿里备用 Key（D3_FALLBACK_API_KEY / D3_FALLBACK_API_KEY）", "ok", f"已配置（长度 {len(bl.api_key())}，未打印明文；环境或注册表读取）")
     else:
-        add("阿里备用 Key（DASHSCOPE_API_KEY / ALIYUN_BAILIAN_API_KEY）", "warn", "未配置（不影响科大主通道；配置后故障时才可用阿里审批备用）")
+        add("阿里备用 Key（D3_FALLBACK_API_KEY / D3_FALLBACK_API_KEY）", "warn", "未配置（不影响科大主通道；配置后故障时才可用阿里审批备用）")
     add("阿里备用端点（仅配置检查）", "ok", bl.endpoint_url() + "（授权需每次经用户审批，MCP 绝不自动外发）")
 
     if live_aliyun:

@@ -11,6 +11,8 @@ import urllib.error
 
 # 单元测试全程写入独立临时日志目录，绝不污染真实运行审计统计
 os.environ["D3_LOG_DIR"] = tempfile.mkdtemp(prefix="d3_unit_boot_")
+# 离线假 Key：保证测试不依赖本机真实配置（不发任何网络请求）
+os.environ.setdefault("D3_API_KEY", "sk-test-dummy-key")
 
 import d3_client as d3
 import scenarios as sc
@@ -454,8 +456,8 @@ def test_bailian_fallback():
     orig_bl_call = bl.call
     orig_has_key = bl.has_api_key
     orig_ext_full = bl._extract_images_and_state
-    orig_key_env = os.environ.get("DASHSCOPE_API_KEY")
-    os.environ["DASHSCOPE_API_KEY"] = "sk-test-dummy-key"
+    orig_key_env = os.environ.get("D3_FALLBACK_API_KEY")
+    os.environ["D3_FALLBACK_API_KEY"] = "sk-test-dummy-key"
     os.environ["D3_NO_CACHE"] = "1"
     try:
         bl._post_once = fake_post_text
@@ -600,9 +602,9 @@ def test_bailian_fallback():
         bl.has_api_key = orig_has_key
         bl._extract_images_and_state = orig_ext_full
         if orig_key_env is None:
-            os.environ.pop("DASHSCOPE_API_KEY", None)
+            os.environ.pop("D3_FALLBACK_API_KEY", None)
         else:
-            os.environ["DASHSCOPE_API_KEY"] = orig_key_env
+            os.environ["D3_FALLBACK_API_KEY"] = orig_key_env
         os.environ.pop("D3_NO_CACHE", None)
 
 
