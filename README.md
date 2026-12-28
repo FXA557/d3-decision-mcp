@@ -61,7 +61,8 @@
 | `doctor.py` | 离线配置体检；`--live` 只测科大、**不碰阿里**；仅显式 `--live-aliyun` 才发最小算术题验证阿里连通 |
 | `stats.py` | 审计统计（provider 分布、成功率、审批签发/执行次数；待审批不计入失败率） |
 | `audit.py` | JSONL 审计；默认不记原文只记输入 hash，2 MB 轮转，`D3_NO_LOG=1` 可关，`D3_LOG_PREVIEW=1` 才记预览 |
-| `test_local.py` / `test_smoke.py` | **80 项**离线 mock 测试（审批闸、分片、绑图、故障映射等），全程不打真实网络 |
+| `test_local.py` | **80 项**离线 mock 测试（审批闸、分片、绑图、故障映射等），全程不打真实网络 |
+| `test_smoke.py` | 真实网关端到端冒烟测试（握手、场景、负例），会消耗实际请求 |
 
 ---
 
