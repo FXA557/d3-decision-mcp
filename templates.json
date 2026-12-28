@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "comment": "custom 场景的外部模板库。可用 {{变量名}} 占位，由调用方 params 传入替换；可直接增改模板而无需改 Python。注意：questions 类型仅支持 predicate / choice / score，单次 ≤64 问。",
+  "templates": {
+    "literature_screen": {
+      "description": "文献是否值得精读/引用初筛（材料/化学/光伏通用）。params 可传 topic（我的研究主题），也可在 input 里直接给标题+摘要。",
+      "input_template": "我的研究主题：{{topic}}\n候选文献信息（标题/摘要/期刊/年份）：\n{{paper}}",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "topic_relevant",
+          "instructions": "这篇文献与我的研究主题高度相关，值得纳入进一步评估"
+        },
+        {
+          "type": "predicate",
+          "name": "method_credible",
+          "instructions": "从给出的信息看，这篇文献的研究方法或证据链基本可信、没有明显硬伤"
+        },
+        {
+          "type": "predicate",
+          "name": "has_novel_idea",
+          "instructions": "这篇文献在机制、方法或性能上有明确的新意，而不只是常规重复"
+        },
+        {
+          "type": "choice",
+          "name": "action",
+          "instructions": "综合相关性、可信度与新意，对这篇文献最合适的处理动作",
+          "choices": [
+            {
+              "value": "read_full",
+              "description": "值得精读全文并提取关键数据"
+            },
+            {
+              "value": "skim_figures",
+              "description": "只需浏览图表和结论部分"
+            },
+            {
+              "value": "cite_only",
+              "description": "暂不需要精读，仅在写综述时引用其结论"
+            },
+            {
+              "value": "skip",
+              "description": "不相关或价值低，直接跳过"
+            }
+          ]
+        },
+        {
+          "type": "predicate",
+          "name": "need_ask_user",
+          "instructions": "缺少关键信息（如无摘要、主题不明），需要先向用户确认筛选标准"
+        }
+      ],
+      "expect": {
+        "topic_relevant": "yes",
+        "method_credible": "yes"
+      }
+    },
+    "experiment_sanity": {
+      "description": "实验结果/数据分析结论的逻辑与证据自洽性快检。params 可传 goal（实验目的），在 input 中给出数据与结论。",
+      "input_template": "实验/分析目的：{{goal}}\n实验条件、数据与得出的结论：\n{{report}}",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "data_supports_claim",
+          "instructions": "给出的数据在量级和趋势上足以支撑所声称的结论，没有夸大"
+        },
+        {
+          "type": "predicate",
+          "name": "no_internal_contradiction",
+          "instructions": "陈述内部前后一致，数值、单位、变量之间没有自相矛盾"
+        },
+        {
+          "type": "predicate",
+          "name": "controls_considered",
+          "instructions": "结论区分了因果与相关，并考虑了主要混杂因素或对照实验"
+        },
+        {
+          "type": "predicate",
+          "name": "statistical_concern",
+          "instructions": "存在样本量过小、挑数据、或把噪声当信号等统计层面的明显疑点"
+        },
+        {
+          "type": "choice",
+          "name": "verdict_hint",
+          "instructions": "这份实验结论当前的可信度档位",
+          "choices": [
+            {
+              "value": "solid",
+              "description": "证据充分且自洽，可写入报告"
+            },
+            {
+              "value": "needs_verification",
+              "description": "方向合理但需补充验证或复核计算"
+            },
+            {
+              "value": "weak",
+              "description": "证据不足，结论应大幅降级表述或重做实验"
+            }
+          ]
+        },
+        {
+          "type": "predicate",
+          "name": "need_ask_user",
+          "instructions": "关键实验条件或原始数据缺失，需要用户补充才能判断"
+        }
+      ],
+      "expect": {
+        "data_supports_claim": "yes",
+        "no_internal_contradiction": "yes",
+        "controls_considered": "yes",
+        "statistical_concern": "no"
+      }
+    },
+    "code_change_risk": {
+      "description": "代码改动或补丁上线前风险评估（kind 可配合 result_review 使用，本模板偏行为决策）。",
+      "input_template": "修改目标：{{goal}}\n代码改动 / diff 摘要：\n{{diff}}",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "behavior_changed_beyond_goal",
+          "instructions": "改动除了实现目标外，还意外改变了无关功能或默认行为"
+        },
+        {
+          "type": "predicate",
+          "name": "has_unhandled_edge_case",
+          "instructions": "改动没有处理明显的边界情况（空值、异常输入、并发或路径编码问题）"
+        },
+        {
+          "type": "predicate",
+          "name": "destructive_side_effect",
+          "instructions": "改动包含删除、覆盖文件、修改全局配置等不可逆副作用，需要备份或确认"
+        },
+        {
+          "type": "choice",
+          "name": "action",
+          "instructions": "这段改动现在最合适的处理方式",
+          "choices": [
+            {
+              "value": "apply_now",
+              "description": "风险低、逻辑自洽，可直接应用"
+            },
+            {
+              "value": "apply_with_tests",
+              "description": "可应用，但必须先跑针对性测试验证"
+            },
+            {
+              "value": "revise_first",
+              "description": "有明显缺陷，应先修改再应用"
+            }
+          ]
+        },
+        {
+          "type": "predicate",
+          "name": "need_ask_user",
+          "instructions": "改动影响范围不清或涉及用户重要文件，需要用户确认"
+        }
+      ],
+      "expect": {
+        "behavior_changed_beyond_goal": "no",
+        "has_unhandled_edge_case": "no",
+        "destructive_side_effect": "no"
+      }
+    },
+    "ppt_page_review": {
+      "description": "学术汇报 PPT 单页渲染图验收（需同时传 images 路径数组，custom 会自动走多模态）。",
+      "input_template": "这页 PPT 的汇报意图与受众要求：{{goal}}\n请结合所附页面图片判断以下问题：",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "layout_clean",
+          "instructions": "页面排版整洁，文字、图片、表格之间没有重叠、遮挡或明显出界"
+        },
+        {
+          "type": "predicate",
+          "name": "readable_projection",
+          "instructions": "正文字号和图表标注在会议室投影下足够清晰可读，不过于密集"
+        },
+        {
+          "type": "predicate",
+          "name": "message_clear",
+          "instructions": "页面标题和核心视觉能直接传达一个明确结论，而不是堆砌无关信息"
+        },
+        {
+          "type": "choice",
+          "name": "action",
+          "instructions": "这页 PPT 的处理建议",
+          "choices": [
+            {
+              "value": "keep",
+              "description": "版式与表达合格，保留"
+            },
+            {
+              "value": "minor_fix",
+              "description": "小问题（如局部对齐/图注），微调即可"
+            },
+            {
+              "value": "rework",
+              "description": "布局或信息组织有硬伤，需要重排本页"
+            }
+          ]
+        },
+        {
+          "type": "predicate",
+          "name": "need_ask_user",
+          "instructions": "看不清汇报意图或缺少上下文要求，需用户确认"
+        }
+      ],
+      "expect": {
+        "layout_clean": "yes",
+        "readable_projection": "yes",
+        "message_clear": "yes"
+      }
+    }
+  }
+}
