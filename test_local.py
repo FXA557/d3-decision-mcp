@@ -372,6 +372,13 @@ def run_v05_tests():
         p4 = write_tr([], "这个结果很明确，不用 d3 判，我直接给结论：通过。")
         check("否定表达『不用 d3 判』不误拦", d3_hook.on_stop({"session_id": "s4", "transcript_path": p4}) == {})
 
+        p4b = write_tr([], "Stop 保留硬拦截：模型只要嘴上说了「用 d3 判一下」却没真调，仍会被打回补调。另外“用 d3 判”也算示例。")
+        check("元讨论引号内示例句不误拦",
+              d3_hook.on_stop({"session_id": "s4b", "transcript_path": p4b}) == {})
+        p4c = write_tr([], "解释完规则了，这一轮我真要让 d3 判一下结论对不对。")
+        check("剥离引号后引号外真实承诺仍拦截",
+              d3_hook.on_stop({"session_id": "s4c", "transcript_path": p4c}).get("_exit2") is True)
+
         # 子进程端到端：exit code = 2 且 stderr 非空、stdout 为合法 JSON
         p5 = write_tr([], "我接下来用 d3_decide 检查一下。")
         proc = subprocess.run([sys.executable, os.path.join(os.path.dirname(server.__file__), "hooks", "d3_hook.py")],

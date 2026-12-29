@@ -108,14 +108,20 @@ def _extract_text(content) -> str:
 
 _FENCED_CODE = re.compile(r"```[\s\S]*?```")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
+_CJK_CORNER_QUOTE = re.compile(r"「[^」\n]*」")
+_CJK_CURLY_QUOTE = re.compile(r"“[^”\n]*”")
 
 
 def strip_quoted_code(text: str) -> str:
-    """剥离围栏代码块与行内代码，避免『解释/引用 d3_decide(...)』被当成调用承诺。
+    """剥离围栏代码块、行内代码与成对中文引号引文，避免『解释/举例』被当成调用承诺。
 
+    覆盖「…」/“…” 是因为讲解钩子规则时常把触发例句放在引号里（实测误报：写「用 d3 判一下」被拦截）。
     只用于 Stop 意向判定，不影响 transcript 中 function_call 的检测。
     """
-    return _INLINE_CODE.sub(" ", _FENCED_CODE.sub(" ", text or ""))
+    t = _FENCED_CODE.sub(" ", text or "")
+    t = _INLINE_CODE.sub(" ", t)
+    t = _CJK_CORNER_QUOTE.sub(" ", t)
+    return _CJK_CURLY_QUOTE.sub(" ", t)
 
 
 def parse_turn_from_transcript(transcript_path: str):
