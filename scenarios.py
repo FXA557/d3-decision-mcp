@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import base64
-import mimetypes
+import io
 import os
 
 P_HI, P_LO = 0.75, 0.25
@@ -624,15 +624,178 @@ def pr_summary(d):
 
 
 # ============================================================
-# 6. image_check — 图片裁剪质检
+# 6. image_check / custom 共用：图片安全校验与可控压缩
 # ============================================================
-def _data_url(path: str) -> str:
+IMAGE_MODES = ("auto", "original", "compress")
+# 仅允许的光栅格式白名单：既查文件头魔数，又用 Pillow 实解码核对 im.format；SVG/PDF/文本一律拒绝
+ALLOWED_RASTER_FORMATS = {"PNG", "JPEG", "WEBP", "BMP", "GIF", "TIFF"}
+ALLOWED_PASSTHRU_MIMES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+IMAGE_MAX_READ_BYTES = 60 * 1024 * 1024        # 原始文件读取硬上限 60MB（防超大文件占满内存）
+IMAGE_ORIGINAL_MAX_BYTES = 10 * 1024 * 1024    # original 直传上限 10MB（防远端 ConnectionReset）
+IMAGE_AUTO_BYTES = 1_500_000                   # auto 模式超过 1.5MB 才自动压
+IMAGE_AUTO_MAX_SIDE = 2048                     # auto 模式最长边超过 2048px 才自动缩
+MAX_SOURCE_PIXELS = 100_000_000                # 1 亿像素上限（防解压炸弹）
+DEFAULT_IMAGE_MAX_SIDE = 1568                  # 默认压缩目标最长边（兼顾小字可读与 token/体积）
+
+
+def _image_opts(args: dict) -> tuple[str, int]:
+    mode = str(args.get("image_mode") or "auto").strip().lower()
+    if mode not in IMAGE_MODES:
+        raise ValueError(f"image_mode 只支持 {list(IMAGE_MODES)}（当前 {mode!r}）")
+    raw_side = args.get("image_max_side", DEFAULT_IMAGE_MAX_SIDE)
+    try:
+        max_side = int(raw_side)
+    except Exception:
+        raise ValueError(f"image_max_side 必须是整数（256–4096），当前 {raw_side!r}")
+    if not (256 <= max_side <= 4096):
+        raise ValueError(f"image_max_side 需在 256–4096 之间，当前 {max_side}")
+    return mode, max_side
+
+
+def _sniff_image_kind(raw: bytes) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "WEBP"
+    if raw[:4] == b"GIF8":
+        return "GIF"
+    if raw[:2] == b"BM":
+        return "BMP"
+    if raw[:4] in (b"II*\x00", b"MM\x00*"):
+        return "TIFF"
+    return None
+
+
+def _encode_jpeg_white_bg(im, quality: int = 90) -> bytes:
+    """RGBA/调色板透明图铺白底后转 JPEG，避免透明像素转黑。"""
+    from PIL import Image
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        rgb = bg
+    else:
+        rgb = im.convert("RGB")
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def _encode_png(im) -> bytes:
+    out = im
+    if out.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+        out = im.convert("RGBA")
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _prepare_image(path: str, mode: str = "auto", max_side: int = DEFAULT_IMAGE_MAX_SIDE) -> tuple[str, dict]:
+    """安全读取本地图片并返回 (data_url, meta)。
+
+    安全底线（三种 image_mode 都强制执行）：
+      1) 文件存在且大小 <= 60MB；2) 文件头魔数属于白名单；3) Pillow 能实际解码且格式在白名单内、像素数 <=1亿。
+    是否压缩由调用方（模型）通过 image_mode 决定：
+      - original：原样直传（BMP/GIF/TIFF 转 PNG 以兼容网关），>10MB 拒绝并提示改用压缩；
+      - compress：强制缩放到 max_side 内并转 JPEG(q=90)，若原图已够小且更小则保留原图；
+      - auto（默认）：正常图原样不动；仅当 >1.5MB 或最长边 >2048px 时缩放压缩。
+    """
+    try:
+        from PIL import Image
+    except ImportError as e:
+        raise ValueError("图片安全解码与压缩需要 Pillow（PIL），当前 Python 环境未安装 Pillow；请先安装 Pillow 或不传 images") from e
+    mode = str(mode or "auto").strip().lower()
+    if mode not in IMAGE_MODES:
+        raise ValueError(f"image_mode 只支持 {list(IMAGE_MODES)}，当前 {mode!r}")
+    max_side = int(max_side)
+    if not (256 <= max_side <= 4096):
+        raise ValueError(f"image_max_side 需在 256–4096 之间，当前 {max_side}")
     if not os.path.isfile(path):
-        raise ValueError(f"图片不存在: {path}")
-    mime = mimetypes.guess_type(path)[0] or "image/png"
+        raise ValueError(f"图片不存在或不是文件: {path}")
+    fsize = os.path.getsize(path)
+    if fsize > IMAGE_MAX_READ_BYTES:
+        raise ValueError(f"图片文件过大（{fsize / 1048576:.1f}MB > 60MB 读取上限），请先压缩: {path}")
+    if mode == "original" and fsize > IMAGE_ORIGINAL_MAX_BYTES:
+        raise ValueError(
+            f"image_mode=original 拒绝直传超过 10MB 的原图（{fsize / 1048576:.1f}MB，易触发上游连接重置）: {path}；"
+            "请改用 image_mode='compress' 或 'auto'"
+        )
     with open(path, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
+        raw = f.read()
+    kind = _sniff_image_kind(raw)
+    if kind is None or kind not in ALLOWED_RASTER_FORMATS:
+        raise ValueError(
+            f"拒绝非图片/未知格式文件（文件头魔数不在 PNG/JPEG/WebP/BMP/GIF/TIFF 白名单内），不会外发: {path}"
+        )
+    try:
+        with Image.open(io.BytesIO(raw)) as probe:
+            fmt = (probe.format or "").upper()
+            w0, h0 = probe.size
+            if fmt not in ALLOWED_RASTER_FORMATS:
+                raise ValueError(f"图片解码格式 {fmt} 不在允许白名单内: {path}")
+            if w0 * h0 > MAX_SOURCE_PIXELS:
+                raise ValueError(f"图片像素数 {w0}x{h0} 超过 1 亿像素安全上限: {path}")
+            probe.load()
+            if getattr(probe, "is_animated", False):
+                probe.seek(0)
+            im = probe.copy()
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"图片字节损坏或无法被 Pillow 解码，已拒绝外发: {path}（{type(e).__name__}: {e}）")
+
+    w0, h0 = im.size
+    w, h = w0, h0
+    out_raw = raw
+    out_mime = ALLOWED_PASSTHRU_MIMES.get(kind, "image/png")
+    action = "original"
+
+    need_resize = max(w0, h0) > (max_side if mode != "auto" else IMAGE_AUTO_MAX_SIDE)
+    need_reencode = (
+        mode == "compress"
+        or (mode == "auto" and (fsize > IMAGE_AUTO_BYTES or max(w0, h0) > IMAGE_AUTO_MAX_SIDE or kind not in ALLOWED_PASSTHRU_MIMES))
+        or (mode == "original" and kind not in ALLOWED_PASSTHRU_MIMES)
+    )
+    if need_resize or need_reencode:
+        work = im
+        if need_resize and max(w0, h0) > 0:
+            # 触发缩放时统一缩到目标 max_side 内（不超过 1.0 不放大）
+            scale = min(1.0, max_side / float(max(w0, h0)))
+            if scale < 1.0:
+                w, h = max(1, round(w0 * scale)), max(1, round(h0 * scale))
+                work = im.resize((w, h), Image.Resampling.LANCZOS)
+        has_alpha = work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info)
+        # 无透明通道的截图/渲染页转 JPEG（同分辨率下体积远小于 PNG，防 ConnectionReset）；带透明通道保留 PNG
+        cand = _encode_png(work) if has_alpha else _encode_jpeg_white_bg(work, quality=90 if mode == "compress" else 92)
+        if kind not in ALLOWED_PASSTHRU_MIMES and len(cand) >= len(raw):
+            # BMP/TIFF 等必须转码时若 PNG 更大，退回 JPEG
+            cand = _encode_jpeg_white_bg(work, quality=90)
+        cand_mime = "image/png" if cand[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        if len(cand) < len(raw) or kind not in ALLOWED_PASSTHRU_MIMES:
+            out_raw, out_mime = cand, cand_mime
+            action = "resized_compressed" if (w, h) != (w0, h0) else "reencoded_compressed"
+        else:
+            action = "original_kept_smaller"
+
+    meta = {
+        "image": path,
+        "image_mode": mode,
+        "action": action,
+        "orig_bytes": len(raw),
+        "out_bytes": len(out_raw),
+        "orig_size": [w0, h0],
+        "size": [w, h],
+        "mime": out_mime,
+    }
+    b64 = base64.b64encode(out_raw).decode("ascii")
+    return f"data:{out_mime};base64,{b64}", meta
+
+
+def _data_url(path: str, mode: str = "auto", max_side: int = DEFAULT_IMAGE_MAX_SIDE) -> str:
+    """兼容旧签名：返回经安全校验（及按需压缩）的 data URL。"""
+    return _prepare_image(path, mode=mode, max_side=max_side)[0]
 
 
 def ic_build(args):
@@ -641,17 +804,21 @@ def ic_build(args):
         raise ValueError("image_check 需要 images（本地图片路径数组）")
     if len(images) > 16:
         raise ValueError("image_check 最多 16 张图（每图 2 问）")
+    mode, max_side = _image_opts(args)
     parts = []
+    metas = []
     for i, p in enumerate(images, 1):
+        url, meta = _prepare_image(p, mode=mode, max_side=max_side)
+        metas.append(meta)
         parts.append({"type": "input_text", "text": f"图{i}："})
-        parts.append({"type": "input_image", "image_url": _data_url(p)})
+        parts.append({"type": "input_image", "image_url": url})
     parts.append({"type": "input_text", "text": "请逐图评估裁剪情况。"})
     qs = []
     for i in range(1, len(images) + 1):
         qs.append(_pred(f"cut_content_{i}", f"图{i} 中是否有文字或图形被图片边缘裁断（碰到边缘/不完整）？"))
         qs.append(_choice(f"quality_{i}", f"图{i} 作为论文/幻灯片插图的裁剪情况属于哪一类？", QUALITY_CHOICES))
     qs.append(_pred("need_ask_user", "图片或裁剪要求是否不明确，需要先向用户确认评判标准？"))
-    return {"input": None, "messages": [{"role": "user", "content": parts}], "questions": qs, "images": images}
+    return {"input": None, "messages": [{"role": "user", "content": parts}], "questions": qs, "images": images, "image_meta": metas}
 
 
 def ic_shape(answers, args, built):
@@ -770,10 +937,20 @@ def cu_build(args):
     if images:
         if len(images) > 16:
             raise ValueError("最多 16 张图")
-        parts = [{"type": "input_text", "text": text or "请根据图片回答以下问题。"}]
+        mode, max_side = _image_opts(args)
+        metas = []
+        urls = []
         for p in images:
-            parts.append({"type": "input_image", "image_url": _data_url(p)})
-        return {"input": None, "messages": [{"role": "user", "content": parts}], "questions": qs, "template": tpl_name, "expect": expect}
+            url, meta = _prepare_image(p, mode=mode, max_side=max_side)
+            urls.append(url)
+            metas.append(meta)
+        label_note = f"（共 {len(images)} 张图，按输入顺序编号为图1至图{len(images)}；下方每张图前的「图k：」即对应图k）"
+        parts = [{"type": "input_text", "text": (text or "请根据图片回答以下问题。") + label_note}]
+        for i, url in enumerate(urls, 1):
+            parts.append({"type": "input_text", "text": f"图{i}："})
+            parts.append({"type": "input_image", "image_url": url})
+        return {"input": None, "messages": [{"role": "user", "content": parts}], "questions": qs,
+                "template": tpl_name, "expect": expect, "images": images, "image_meta": metas}
     if not text.strip():
         raise ValueError("custom 需要 input（文本）")
     return {"input": text, "messages": None, "questions": qs, "template": tpl_name, "expect": expect}

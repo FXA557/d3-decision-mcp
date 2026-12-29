@@ -90,7 +90,7 @@ def api_key() -> str:
     raise d3.D3Error(
         "AUTH",
         "未找到备用通道 API Key：D3_FALLBACK_API_KEY 未配置",
-        "请在用户变量中设置 D3_FALLBACK_API_KEY（无需把 Key 发到聊天里）",
+        "请在用户环境变量中设置 D3_FALLBACK_API_KEY（无需把 Key 发到聊天里）",
     )
 
 
@@ -278,21 +278,41 @@ def _extract_images_and_state(input_text, messages) -> tuple[str, list[str]]:
     return state_text, imgs
 
 
+# 仅匹配明确指图的表达：图k / 第k页 / 第k张 / 第k幅 / page k / slide k / image k / fig. k，
+# 绝不裸匹配「第k个/第k项/第k步/第k组」（避免把步骤序号当成图号）
+_REF_PATTERNS = (
+    re.compile(r"图\s*(\d{1,2})(?!\d)"),
+    re.compile(r"第\s*(\d{1,2})\s*(?:页|张|幅)"),
+    re.compile(r"\b(?:page|slide|image|img|fig(?:ure)?)\s*[:#.]?\s*(\d{1,2})(?!\d)", re.I),
+)
+_RANGE_PATTERN = re.compile(r"图\s*(\d{1,2})\s*(?:~|～|至|到|-)\s*图\s*(\d{1,2})(?!\d)")
+
+
 def _asset_ids_for_question(idx_q: int, q: dict, n_imgs: int) -> list[int]:
     """为某题推断它要看哪几张图（返回 1..n_imgs 的图序号，保持升序去重，<=4 张）。
 
-    优先匹配 instructions 里的明确“图k / 第k页 / 第 k 张”等指称；再匹配 name 里的编号（如 s4_overlap、cut_content_2、quality_12）。
-    无法定位时不猜图（返回空列表，由全局 images 兜底或留给 orphan 分配）。
+    只匹配 instructions 里明确的「图k / 第k页 / 第 k 张 / 图a~图b」等图号指称；再回退匹配 name 里的编号
+    （如 s4_overlap、cut_content_2、quality_12）。不匹配「第2个步骤」这类非图序号。
+    无法定位时返回空列表（由 _plan_requests 决定走共享 images 批次，不硬塞给无关题）。
     """
     if n_imgs <= 1:
         return []
     instr = str(q.get("instructions", ""))
     name = str(q.get("name", ""))
     found = set()
-    for m in re.finditer(r"(?:图|第)\s*(\d{1,2})\s*(?:页|张|幅)?", instr):
-        k = int(m.group(1))
-        if 1 <= k <= n_imgs:
-            found.add(k)
+    for m in _RANGE_PATTERN.finditer(instr):
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            a, b = b, a
+        for k in range(a, min(b, a + 8) + 1):
+            if 1 <= k <= n_imgs:
+                found.add(k)
+    if not found:
+        for pat in _REF_PATTERNS:
+            for m in pat.finditer(instr):
+                k = int(m.group(1))
+                if 1 <= k <= n_imgs:
+                    found.add(k)
     if found:
         return sorted(found)[:MAX_IMAGES_PER_QUESTION]
     # name 中按 _ 分段找数字，例如 cut_content_2 -> 2, s4_overlap -> s4 段尾数字 4
@@ -306,34 +326,53 @@ def _asset_ids_for_question(idx_q: int, q: dict, n_imgs: int) -> list[int]:
 
 
 def _build_media_plan(qs: list[dict], imgs: list[str]):
-    """生成每题绑定的 asset 列表（0..n_imgs-1 的下标），保证每个 asset 至少被一题绑定且每题 <=4 图。
+    """生成「明确指定了图号」的题的 asset 绑定列表（0-based 下标）。
 
-    返回 list[list[int]]，与 qs 等长。若所有题都无法定位特定图片且 n_imgs <= 4，则全部共享（走 images 字段）。
+    返回 (plan_bound_or_None, specific_indices, unassigned_indices)：
+      - 全部题都无法定位图时返回 (None, [], list(range(n_q)))，由调用方全部走共享 images 批次；
+      - 部分题明确指定图、部分题未指定时：指定题走 assets（只带各自引用的图，绝不把孤儿图塞给无关题），
+        未指定题单独走共享 images 批次（能看到全部图，而不是 0 张图）。
     """
     n_q, n_imgs = len(qs), len(imgs)
-    bound = [ _asset_ids_for_question(i, q, n_imgs) for i, q in enumerate(qs) ]  # 1-based 图号列表
-    covered = set()
-    for b in bound:
-        covered.update(b)
-    # 没被任何题明确指定的“孤儿图片”：轮流分给当前图片数最少的题，但每题不超过 4 张
-    orphans = [i for i in range(1, n_imgs + 1) if i not in covered]
-    if orphans and len(bound[0]) == 0 and all(len(b) == 0 for b in bound):
-        # 完全无法按题定位图片归属时，由调用方用共享 images（或分批共享）处理
-        return None
-    for o in orphans:
-        cand = [i for i in range(n_q) if len(bound[i]) < MAX_IMAGES_PER_QUESTION]
-        if not cand:
-            # 所有题都满 4 张了：合并到图片数最少的第一题（极少见）
-            cand = sorted(range(n_q), key=lambda i: len(bound[i]))[:1]
-        tgt = min(cand, key=lambda i: (len(bound[i]), i))
-        bound[tgt].append(o)
-        bound[tgt].sort()
-    return [[k - 1 for k in b] for b in bound]  # 转成 0-based 图片下标
+    bound = [_asset_ids_for_question(i, q, n_imgs) for i, q in enumerate(qs)]  # 1-based
+    specific = [i for i in range(n_q) if bound[i]]
+    unassigned = [i for i in range(n_q) if not bound[i]]
+    if not specific:
+        return None, [], list(range(n_q))
+    plan_bound = [None] * n_q
+    for i in specific:
+        plan_bound[i] = [k - 1 for k in bound[i]]
+    return plan_bound, specific, unassigned
 
 
-def _plan_requests(input_text, messages, qs: list[dict]):
-    """把一次 USTC 请求拆成若干个阿里请求计划：[{state, media_field, media_value, bq_list, orig_indices}]。"""
-    state_text, imgs = _extract_images_and_state(input_text, messages)
+def _extract_text_only(input_text, messages) -> str:
+    texts = []
+    if input_text:
+        texts.append(str(input_text))
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, str):
+            texts.append(c)
+        elif isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "input_text":
+                    texts.append(str(p.get("text", "")))
+    return "\n".join(t for t in texts if t).strip() or "请根据输入判断以下问题。"
+
+
+def _plan_requests(input_text, messages, qs: list[dict], imgs_override: list[str] | None = None):
+    """把一次 USTC 请求拆成若干个阿里请求计划：[{state, media_field, media_value, bq, orig, q_objs}]。
+
+    imgs_override：审批预览等纯本地估算场景传入占位图列表以避免解码 base64；真实调用不传。
+    """
+    if imgs_override is not None:
+        _, n_real = _extract_images_and_state_safe(input_text, messages)
+        state_text = _extract_text_only(input_text, messages)
+        imgs = list(imgs_override) if imgs_override else ["preview://img"] * n_real
+        if len(imgs) > n_real and n_real > 0:
+            imgs = imgs[:n_real]
+    else:
+        state_text, imgs = _extract_images_and_state(input_text, messages)
     n_q = len(qs)
     if not imgs:
         # 纯文本：直接按 16 题切片
@@ -345,22 +384,30 @@ def _plan_requests(input_text, messages, qs: list[dict]):
                            "bq": bq, "orig": list(range(s, s + len(sub))), "q_objs": sub})
         return chunks
 
-    plan_bound = _build_media_plan(qs, imgs) if len(imgs) > 1 else None
-    if plan_bound is None:
-        # 共享图片模式（images 字段，所有题看同一组图片）：按 16 题切，但若总图数 >16 则需先分批图（此处 imgs<=16 场景为主）
-        chunks = []
-        for s in range(0, n_q, MAX_QUESTIONS_PER_REQ):
-            sub = qs[s:s + MAX_QUESTIONS_PER_REQ]
-            if len(imgs) > MAX_ASSETS_PER_REQ:
-                raise d3.D3Error("BAD_REQUEST", f"共享图片 {len(imgs)} 张超过阿里单请求上限 {MAX_ASSETS_PER_REQ}，且无法按题自动分配",
-                                 "请按图片分组分批调用 custom(image_check 会自动按题分配)")
+    def shared_chunks(indices: list[int]) -> list[dict]:
+        if not indices:
+            return []
+        if len(imgs) > MAX_ASSETS_PER_REQ:
+            raise d3.D3Error(
+                "BAD_REQUEST",
+                f"未明确指定图号的共享图片题面对 {len(imgs)} 张图，超过阿里单请求 images 上限 {MAX_ASSETS_PER_REQ}",
+                "请在题目 instructions 中写明「图1」「第2页」等图号，让系统自动按题绑定 assets 分批",
+            )
+        out = []
+        for s in range(0, len(indices), MAX_QUESTIONS_PER_REQ):
+            sub_idx = indices[s:s + MAX_QUESTIONS_PER_REQ]
+            sub = [qs[i] for i in sub_idx]
             bq = {f"q{i}": _to_bailian_question(q, f"q{i}") for i, q in enumerate(sub)}
-            chunks.append({"state": state_text, "media_field": "images",
-                           "media_value": [{"type": "image", "url": u} for u in imgs],
-                           "bq": bq, "orig": list(range(s, s + len(sub))), "q_objs": sub})
-        return chunks
+            out.append({"state": state_text, "media_field": "images",
+                        "media_value": [{"type": "image", "url": u} for u in imgs],
+                        "bq": bq, "orig": list(sub_idx), "q_objs": sub})
+        return out
 
-    # assets 按题绑定模式：贪心组批，保证每批题目 <=16、涉及的不同 asset 数 <=16
+    plan_bound, specific, unassigned = _build_media_plan(qs, imgs) if len(imgs) > 1 else (None, [], list(range(n_q)))
+    if plan_bound is None:
+        return shared_chunks(list(range(n_q)))
+
+    # assets 按题绑定模式：仅组明确指定了图号的题；只发送本批被引用的 asset（孤儿图不发送、不硬绑给无关题）
     asset_id = {img_idx: f"img_{img_idx + 1}" for img_idx in range(len(imgs))}
     chunks = []
     cur_qs, cur_idx, cur_assets = [], [], set()
@@ -372,11 +419,9 @@ def _plan_requests(input_text, messages, qs: list[dict]):
         bq = {}
         for local_i, q in enumerate(cur_qs):
             q_orig_i = cur_idx[local_i]
-            b_indices = plan_bound[q_orig_i]
+            b_indices = plan_bound[q_orig_i] or []
             aids = [asset_id[bi] for bi in b_indices]
             bq[f"q{local_i}"] = _to_bailian_question(q, f"q{local_i}", bound_assets=aids)
-        media = {asset_id[bi]: {"type": "image", "url": imgs[bi]} for bi in sorted(cur_assets)}
-        # 校验本批每个 asset 都至少被某题引用（构造保证，这里防御性再算一次）
         used = set()
         for v in bq.values():
             ins = v["instructions"]
@@ -384,21 +429,26 @@ def _plan_requests(input_text, messages, qs: list[dict]):
                 for k, val in ins.items():
                     if k.startswith("image_") and isinstance(val, str):
                         used.add(val)
-        missing = set(media.keys()) - used
-        if missing:
-            raise d3.D3Error("UPSTREAM", f"内部 assets 引用计划遗漏: {sorted(missing)}", "请重试或缩小图片批量")
+        media = {aid: {"type": "image", "url": imgs[int(aid.split("_")[1]) - 1]} for aid in sorted(used, key=lambda x: int(x.split("_")[1]))}
+        if not media:
+            # 防御：理论不该发生（cur_qs 全部来自 specific）
+            cur_qs, cur_idx, cur_assets = [], [], set()
+            return
         chunks.append({"state": state_text, "media_field": "assets", "media_value": media,
                        "bq": bq, "orig": list(cur_idx), "q_objs": list(cur_qs)})
         cur_qs, cur_idx, cur_assets = [], [], set()
 
-    for qi, q in enumerate(qs):
-        qa = set(plan_bound[qi])  # 图片下标集合（asset_id 与下标一一对应）
+    for qi in specific:
+        q = qs[qi]
+        qa = set(plan_bound[qi] or [])
         if cur_qs and (len(cur_qs) >= MAX_QUESTIONS_PER_REQ or len(cur_assets | qa) > MAX_ASSETS_PER_REQ):
             flush()
         cur_qs.append(q)
         cur_idx.append(qi)
         cur_assets |= qa
     flush()
+    # 未明确指图的题单独走共享 images 批，能看全部图而不污染其它题的 assets 绑定
+    chunks.extend(shared_chunks(unassigned))
     return chunks
 
 
@@ -418,7 +468,7 @@ def _map_error(http_code: int, raw_body: str, retryable_flag: bool = False):
     where = f" (field={detail.get('field')}, error_code={err_code or code_field})" if detail else f" ({err_code or code_field})" if (err_code or code_field) else ""
 
     if http_code in (401, 403):
-        return d3.D3Error("AUTH", f"阿里云百炼鉴权失败 (HTTP {http_code}): {short}", "检查 D3_FALLBACK_API_KEY / D3_FALLBACK_API_KEY 与业务空间权限")
+        return d3.D3Error("AUTH", f"阿里云百炼鉴权失败 (HTTP {http_code}): {short}", "检查 D3_FALLBACK_API_KEY 与业务空间权限")
     if http_code == 429:
         return d3.D3Error("RATE_LIMIT", f"阿里云百炼触发限流 (HTTP 429): {short}", "稍后重试")
     if err_code in _RETRYABLE_ERR_CODES or (retryable_flag and http_code >= 500):
@@ -428,28 +478,62 @@ def _map_error(http_code: int, raw_body: str, retryable_flag: bool = False):
     return d3.D3Error("BAD_REQUEST", f"阿里请求被拒 (HTTP {http_code}){where}: {short}", "按 error_code 与 field 修正请求字段（不要盲改 questions 重试）")
 
 
-def _post_once(payload: dict, timeout: int) -> dict:
+def _remaining_budget(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def _check_budget_or_raise(deadline: float | None, where: str = ""):
+    rem = _remaining_budget(deadline)
+    if rem is not None and rem <= 1.0:
+        raise d3.D3Error(
+            "TIMEOUT_BUDGET",
+            f"已达到本次调用设定的总截止时间预算（timeout_budget_s），在{where or '执行过程中'}停止等待",
+            "若判断仍需要，可调大 timeout_budget_s 重试（审批单在网络失败重试窗口内可沿用），或由主模型直接判断",
+        )
+    return rem
+
+
+def _budget_sleep(seconds: float, deadline: float | None):
+    if seconds <= 0:
+        return
+    rem = _remaining_budget(deadline)
+    if rem is not None and seconds > rem - 1.0:
+        raise d3.D3Error(
+            "TIMEOUT_BUDGET",
+            "重试退避等待将超过本次 timeout_budget_s 总截止时间预算，已提前终止重试",
+            "可调大 timeout_budget_s 重试，或由主模型直接判断",
+        )
+    time.sleep(seconds)
+
+
+def _post_once(payload: dict, timeout: int, deadline: float | None = None) -> dict:
     key = api_key()
     auth = ("Bearer " + key) if os.environ.get("D3_FALLBACK_AUTH_BEARER", "1") != "0" else key
     url = endpoint_url()
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     last_err = None
     for attempt in range(3):
+        rem = _check_budget_or_raise(deadline, "阿里请求重试前")
+        t_req = timeout if rem is None else min(timeout, max(1.0, rem - 0.5))
         req = urllib.request.Request(url, data=data, method="POST", headers={
             "Content-Type": "application/json", "Authorization": auth,
         })
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=t_req) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             raw = e.read().decode("utf-8", "replace")
             # 若是鉴权 401 且当前用了 Bearer，而环境变量未显式指定，允许不带 Bearer 重试一次（兼容你给的 curl 写法）
             if e.code == 401 and auth.startswith("Bearer ") and os.environ.get("D3_FALLBACK_AUTH_BEARER") is None:
+                rem2 = _check_budget_or_raise(deadline, "阿里鉴权重试前")
+                t_req2 = timeout if rem2 is None else min(timeout, max(1.0, rem2 - 0.5))
                 try:
                     req2 = urllib.request.Request(url, data=data, method="POST", headers={
                         "Content-Type": "application/json", "Authorization": key,
                     })
-                    with urllib.request.urlopen(req2, timeout=timeout) as r2:
+                    with urllib.request.urlopen(req2, timeout=t_req2) as r2:
                         return json.loads(r2.read().decode("utf-8"))
                 except urllib.error.HTTPError as e2:
                     raw2 = e2.read().decode("utf-8", "replace")
@@ -457,23 +541,32 @@ def _post_once(payload: dict, timeout: int) -> dict:
                     raw = raw2
             err = _map_error(e.code, raw)
             if err.code in ("RATE_LIMIT", "UPSTREAM_FAULT") and attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+                _budget_sleep(1.5 * (attempt + 1), deadline)
                 last_err = err
                 continue
             raise err
+        except d3.D3Error:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last_err = d3.D3Error("UPSTREAM_FAULT", f"连接阿里百炼网络错误/超时: {type(e).__name__}: {e}", "网络波动，可稍后重试")
             if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+                _budget_sleep(1.5 * (attempt + 1), deadline)
                 continue
             raise last_err
     raise last_err or d3.D3Error("UPSTREAM_FAULT", "请求阿里百炼失败", "稍后重试")
 
 
-# ---------------- 对外入口 ----------------
+# ---------------- 对外入口与费用预览估算 ----------------
+
+# 校准依据（2026-12-29 三组真实阿里 usage：61,760 / 10,869 / 108,293 tokens，误差均 <1%）：
+# 阿里 System One 按「每题分支」分别评估完整 state 并累加 input_tokens，不是按 HTTP 批次只算一遍 state。
+# 我方 d3.estimate_tokens 对中文混排偏保守，乘以经验系数 1.7（state 分支）与 1.5（题目指令/选项）校准。
+EST_STATE_TOKEN_FACTOR = 1.7
+EST_QUESTION_TOKEN_FACTOR = 1.5
+DEFAULT_IMAGE_BRANCH_TOKENS = 650  # 实测 960x540 图 4 题共 2625 tokens（约 656/分支），含少量文字后单图约 600 token
+
 
 def estimate_text_tokens(input_text, messages, questions) -> int:
-    _, imgs = _extract_images_and_state_safe(input_text, messages)
     text = input_text if input_text is not None else d3._messages_text(messages)
     qtext = json.dumps(questions, ensure_ascii=False)
     return d3.estimate_tokens(text or "") + d3.estimate_tokens(qtext)
@@ -494,15 +587,98 @@ def _extract_images_and_state_safe(input_text, messages):
         return input_text or "", 0
 
 
+def _raw_image_urls(messages) -> list[str]:
+    urls = []
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "input_image":
+                    u = p.get("image_url")
+                    if isinstance(u, dict):
+                        u = u.get("url")
+                    urls.append(str(u or ""))
+    return urls
+
+
+def _est_single_image_tokens(u: str) -> int:
+    """从 data URL 头部读像素尺寸，按 28x28 patch 粗估视觉 token（只解码前 ~18KB 读头，不做完整解码/转换）。"""
+    try:
+        if isinstance(u, str) and u.startswith("data:") and "," in u:
+            b64s = u.split(",", 1)[1]
+            chunk = b64s[:24000]
+            chunk = chunk[:len(chunk) // 4 * 4]
+            raw_head = base64.b64decode(chunk)
+            from PIL import Image
+            with Image.open(io.BytesIO(raw_head)) as im:
+                w, h = im.size
+            est = int(-(-w // 28) * -(-h // 28))
+            return max(64, min(4096, est))
+    except Exception:
+        pass
+    return DEFAULT_IMAGE_BRANCH_TOKENS
+
+
+def _step_image_refs(step: dict, img_toks: list[int]) -> list[list[int]]:
+    """返回本批每道题各自能看到的图片 token 列表（与 step['bq'] 顺序一致）。"""
+    n_bq = len(step["bq"])
+    if step["media_field"] == "images":
+        return [list(img_toks) for _ in range(n_bq)]
+    if step["media_field"] == "assets":
+        media = step["media_value"] or {}
+        out = []
+        for bv in step["bq"].values():
+            ins = bv.get("instructions")
+            refs = []
+            if isinstance(ins, dict):
+                for k, val in ins.items():
+                    if k.startswith("image_") and isinstance(val, str) and val in media:
+                        try:
+                            orig_idx = int(val.split("_")[1]) - 1
+                        except Exception:
+                            orig_idx = -1
+                        t = img_toks[orig_idx] if 0 <= orig_idx < len(img_toks) else DEFAULT_IMAGE_BRANCH_TOKENS
+                        refs.append(t)
+            out.append(refs)
+        return out
+    return [[] for _ in range(n_bq)]
+
+
+def _estimate_plan_tokens(plan: list[dict], img_toks: list[int]) -> tuple[int, int, int]:
+    """返回 (估算总输入tokens含图, 文本+题目分支tokens, 图片分支tokens)。阿里按题分支累加 state。"""
+    text_branch = 0
+    img_branch = 0
+    for step in plan:
+        st_tok = d3.estimate_tokens(step["state"] or "")
+        refs_per_q = _step_image_refs(step, img_toks)
+        for (bv, refs) in zip(step["bq"].values(), refs_per_q):
+            q_tok = d3.estimate_tokens(json.dumps(bv, ensure_ascii=False))
+            text_branch += int(EST_STATE_TOKEN_FACTOR * st_tok + EST_QUESTION_TOKEN_FACTOR * q_tok)
+            img_branch += sum(refs)
+    return text_branch + img_branch, text_branch, img_branch
+
+
 def preview_offer(input_text, messages, questions) -> dict:
-    """供 server.py 生成给用户看的审批说明（纯本地计算，不发任何网络请求）。"""
+    """供 server.py 生成给用户看的审批说明（纯本地计算，不发任何网络请求、不解码完整图片）。
+
+    修正旧版两处低估：
+      1) 按 _plan_requests 的真实分批（含按图绑定分批与未指图共享批）算精确 HTTP 批次数；
+      2) 阿里按题分支重复评估 state，token 按「Σ每题分支(1.7*state + 1.5*question)」校准（非仅乘 HTTP 批数）；
+         图片 token 也纳入总额估算。保留旧键名兼容，另给 est_input_tokens_total / est_cost_cny_total。
+    """
     text_chars = len(input_text if input_text is not None else d3._messages_text(messages) or "")
+    raw_urls = _raw_image_urls(messages)
     _, n_imgs = _extract_images_and_state_safe(input_text, messages)
-    est_tokens = estimate_text_tokens(input_text, messages, questions)
-    n_http_reqs = max(1, -(-len(questions) // MAX_QUESTIONS_PER_REQ))
-    # 注意：多批拆分时 state 会随批次重复发送，这里按真实最坏批次数估算文本 token 上界
-    est_total_text_tokens = est_tokens * n_http_reqs if len(questions) > MAX_QUESTIONS_PER_REQ else est_tokens
-    est_cost = round(est_total_text_tokens / 1_000_000 * PRICE_CNY_PER_M_INPUT_TOKENS, 6)
+    # 用占位 data URL 跑真实分组逻辑，避免预览时解码/转码全部大图
+    dummy_imgs = ["data:image/png;base64,iVBORw0KGgo="] * n_imgs if n_imgs else None
+    plan = _plan_requests(input_text, messages, questions, imgs_override=dummy_imgs if n_imgs else None)
+    img_toks = [_est_single_image_tokens(u) for u in raw_urls]
+    if len(img_toks) < n_imgs:
+        img_toks += [DEFAULT_IMAGE_BRANCH_TOKENS] * (n_imgs - len(img_toks))
+    est_total, est_text_branch, est_img_branch = _estimate_plan_tokens(plan, img_toks)
+    n_http_reqs = max(1, len(plan)) if questions else 0
+    est_cost_total = round(est_total / 1_000_000 * PRICE_CNY_PER_M_INPUT_TOKENS, 6)
+    est_cost_text = round(est_text_branch / 1_000_000 * PRICE_CNY_PER_M_INPUT_TOKENS, 6)
     return {
         "provider": "aliyun-bailian",
         "model": MODEL,
@@ -512,13 +688,22 @@ def preview_offer(input_text, messages, questions) -> dict:
         "image_count": n_imgs,
         "question_count": len(questions),
         "bailian_http_requests": n_http_reqs,
-        "est_input_tokens_text_only": est_total_text_tokens,
-        "est_cost_cny_text_only_excl_images": est_cost,
-        "price_note": f"官方原价 {PRICE_CNY_PER_M_INPUT_TOKENS} 元/百万输入 token（图片 token 另计，可能有控制台限时活动折扣）",
+        "est_input_tokens_total": est_total,
+        "est_cost_cny_total": est_cost_total,
+        "est_text_tokens_branch_billed": est_text_branch,
+        "est_image_tokens_branch_billed": est_img_branch,
+        # 旧键保留兼容：est_input_tokens_text_only 现表示按题分支校准后的纯文本估算（不含图片 token）
+        "est_input_tokens_text_only": est_text_branch,
+        "est_cost_cny_text_only_excl_images": est_cost_text,
+        "estimation_method": (
+            "按阿里真实机制估算：每道题独立携带完整 state 评估，input_tokens 按题分支累加"
+            "（系数经 3 组真实 usage 校准，文本误差 <1%；图片按尺寸粗估，非账单承诺值）"
+        ),
+        "price_note": f"官方原价 {PRICE_CNY_PER_M_INPUT_TOKENS} 元/百万输入 token（图片 token 已按尺寸估算计入总额，控制台限时活动折扣另算）",
     }
 
 
-def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_TIMEOUT, deadline: float | None = None) -> dict:
     """调用阿里百炼 decision-model，返回与 d3_client.call 兼容的结构（answers 为 list，含 usage）。"""
     questions = questions or []
     if not questions:
@@ -527,9 +712,6 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
     _, n_imgs_probe = _extract_images_and_state_safe(input_text, messages)
     if not (text or "").strip() and not n_imgs_probe:
         raise d3.D3Error("BAD_REQUEST", "input 为空", "提供非空文本或图片")
-    est = estimate_text_tokens(input_text, messages, questions)
-    if est > MAX_EST_TOKENS:
-        raise d3.D3Error("INPUT_TOO_LONG", f"输入估算约 {est} tokens，超过阿里安全上限 {MAX_EST_TOKENS}", "分段后再调用")
 
     use_cache = os.environ.get("D3_NO_CACHE", "").strip() != "1"
     ck_raw = json.dumps({"p": "aliyun", "i": input_text, "m": messages, "q": questions}, ensure_ascii=False, sort_keys=True)
@@ -543,6 +725,24 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
         _CACHE.pop(ck, None)
 
     plan = _plan_requests(input_text, messages, questions)
+    raw_urls = _raw_image_urls(messages)
+    img_toks = [_est_single_image_tokens(u) for u in raw_urls]
+    if len(img_toks) < n_imgs_probe:
+        img_toks += [DEFAULT_IMAGE_BRANCH_TOKENS] * (n_imgs_probe - len(img_toks))
+
+    # 上下文硬上限（268,288 tokens）针对「单个问题分支」，不是全部问题简单相加——按分支逐一校验
+    for step in plan:
+        st_tok = d3.estimate_tokens(step["state"] or "")
+        refs_per_q = _step_image_refs(step, img_toks)
+        for (qid, bv), refs in zip(step["bq"].items(), refs_per_q):
+            b_est = int(EST_STATE_TOKEN_FACTOR * st_tok + EST_QUESTION_TOKEN_FACTOR * d3.estimate_tokens(json.dumps(bv, ensure_ascii=False))) + sum(refs)
+            if b_est > MAX_EST_TOKENS:
+                raise d3.D3Error(
+                    "INPUT_TOO_LONG",
+                    f"单个问题分支（state+本题指令+绑定图片）估算约 {b_est} tokens，超过阿里安全上限 {MAX_EST_TOKENS}",
+                    "缩短 state 文本、减少本题绑定图片数，或拆成多次调用",
+                )
+
     merged: list[dict | None] = [None] * len(questions)
     total_in_tokens = 0
     total_latency_ms = 0.0
@@ -550,6 +750,7 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
     n_reqs = 0
 
     for step in plan:
+        _check_budget_or_raise(deadline, f"第 {n_reqs + 1}/{len(plan)} 个阿里批次发出前")
         payload = {
             "model": MODEL,
             "state": step["state"],
@@ -559,10 +760,12 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
             payload["images"] = step["media_value"]
         elif step["media_field"] == "assets":
             payload["assets"] = step["media_value"]
-        # 提交前校验总估算不超过阿里上下文（含图像按每图约 1200 token 粗估）
-        if est > MAX_EST_TOKENS:
-            raise d3.D3Error("INPUT_TOO_LONG", "估算超过阿里上下文上限", "减少输入")
-        resp = _post_once(payload, timeout=timeout)
+        try:
+            resp = _post_once(payload, timeout=timeout) if deadline is None else _post_once(payload, timeout=timeout, deadline=deadline)
+        except d3.D3Error as e:
+            if n_reqs > 0:
+                e.hint = (e.hint + f"（本次多批调用已完成 {n_reqs}/{len(plan)} 个 HTTP 批次后中断，已完成的批次会产生相应 token 费用）").strip()
+            raise
         n_reqs += 1
         model_seen = resp.get("model") or model_seen
         usage = resp.get("usage") or {}

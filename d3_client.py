@@ -20,6 +20,9 @@ from collections import OrderedDict
 DEFAULT_URL = "https://api.llm.ustc.edu.cn/v1/decisions"
 MODEL = "decision"
 DEFAULT_TIMEOUT = 90
+DEFAULT_TOTAL_BUDGET_SEC = 180.0   # 未显式传 timeout_budget_s 时的总墙钟截止上限（替代旧版最坏约 334s 的无限叠加）
+MIN_BUDGET_SEC = 5.0
+MAX_BUDGET_SEC = 600.0
 MAX_QUESTIONS = 64        # 实测: 网关 pydantic 限 128, litellm 上游限 64
 MAX_EST_TOKENS = 60000    # 实测: 网关 max_model_len = 65536, 不截断; 这里留 ~8% 余量
 
@@ -39,13 +42,37 @@ def _cache_key(input_text, messages, questions) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _throttle():
+def _raise_budget_timeout(detail: str):
+    raise D3Error(
+        "TIMEOUT_BUDGET",
+        f"已达到本次调用设定的总截止时间预算（timeout_budget_s）：{detail}",
+        "这不是 question 格式错误，请勿改格式重试；若确需决策模型可适度调大 timeout_budget_s 再试 1 次，或由你（主模型）直接判断",
+    )
+
+
+def _remaining(deadline: float | None) -> float | None:
+    return None if deadline is None else deadline - time.monotonic()
+
+
+def _budget_sleep(seconds: float, deadline: float | None):
+    if seconds <= 0:
+        return
+    rem = _remaining(deadline)
+    if rem is not None and seconds > rem - 0.5:
+        _raise_budget_timeout("重试退避等待会超出剩余预算，已提前停止")
+    time.sleep(seconds)
+
+
+def _throttle(deadline: float | None = None):
     now = time.monotonic()
     while _REQ_TIMES and now - _REQ_TIMES[0] >= _RATE_WINDOW:
         _REQ_TIMES.pop(0)
     if len(_REQ_TIMES) >= _RATE_LIMIT_PER_MIN:
         wait = _RATE_WINDOW - (now - _REQ_TIMES[0]) + 0.1
         if wait > 0:
+            rem = _remaining(deadline)
+            if rem is not None and wait > rem - 0.5:
+                _raise_budget_timeout(f"客户端限速器需等待 {wait:.1f}s 才能发下一请求，超出剩余预算")
             time.sleep(min(wait, 60.0))
             now = time.monotonic()
             while _REQ_TIMES and now - _REQ_TIMES[0] >= _RATE_WINDOW:
@@ -72,8 +99,8 @@ class D3Error(Exception):
 def _reg_env(name: str) -> str | None:
     """进程环境变量缺失时回退读 Windows 用户/系统级注册表环境变量。
 
-    MCP 子进程可能继承早于系统变量写入的父进程环境；注册表回退使
-    用户级/系统级变量设置后无需反复改客户端配置即可生效（与备用通道一致）。
+    MCP 子进程可能继承早于 Machine 变量写入的父进程环境；注册表回退使
+    系统级变量设置后无需反复改 mcp.json 即可生效（与 bailian_client 一致）。
     """
     if os.name != "nt":
         return None
@@ -101,8 +128,8 @@ def api_key() -> str:
     if not key:
         raise D3Error(
             "AUTH",
-            "未找到 API Key：主通道密钥变量为空（含注册表回退）",
-            "在客户端 MCP 配置的该 server 条目中注入主通道密钥变量，或设置系统变量",
+            "未找到 API Key：主通道密钥变量 D3_API_KEY 为空（含注册表回退）",
+            "在客户端 MCP 配置的该 server 条目中注入 D3_API_KEY，或设置系统环境变量",
         )
     return key
 
@@ -182,10 +209,12 @@ def _map_http_error(code: int, msg: str) -> D3Error:
     )
 
 
-def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_TIMEOUT, deadline: float | None = None) -> dict:
     """POST /v1/decisions。
 
     input_text 与 messages 二选一；questions 为网关原始格式的数组。
+    timeout：单次 socket 超时上限（秒）；deadline：time.monotonic() 绝对截止时刻，
+    设置后限流等待、重试退避、每次请求超时都不得越过该总预算（模型可通过 server 的 timeout_budget_s 动态设定）。
     返回完整响应 dict（含 answers / usage）。
     """
     questions = questions or []
@@ -232,7 +261,12 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
     last = ""
     last_is_fault = False
     for attempt in range(3):  # 1 次 + 最多 2 次重试（仅网络/429/5xx 上游故障重试，格式错不重试）
-        _throttle()
+        rem0 = _remaining(deadline)
+        if rem0 is not None and rem0 <= 0.5:
+            _raise_budget_timeout("进入请求前剩余时间已不足 0.5s")
+        _throttle(deadline)
+        rem = _remaining(deadline)
+        t_req = timeout if rem is None else min(timeout, max(0.5, rem - 0.2))
         req = urllib.request.Request(
             url,
             data=data,
@@ -240,7 +274,7 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
             headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=t_req) as r:
                 resp = json.loads(r.read().decode("utf-8"))
                 if use_cache:
                     _CACHE[ckey] = (time.time(), copy.deepcopy(resp))
@@ -265,15 +299,18 @@ def call(input_text=None, messages=None, questions=None, timeout: int = DEFAULT_
                             delay = min(ra, 15.0)
                     except Exception:
                         pass
-                time.sleep(delay)
+                _budget_sleep(delay, deadline)
                 last, last_is_fault = msg, True
                 continue
             raise err
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = f"{type(e).__name__}: {e}"
             last_is_fault = True
+            rem_now = _remaining(deadline)
+            if rem_now is not None and rem_now <= 0.5:
+                _raise_budget_timeout(f"网络请求超时/连接异常（{last}）且总预算已耗尽")
             if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+                _budget_sleep(1.5 * (attempt + 1), deadline)
                 continue
             raise D3Error("UPSTREAM_FAULT", f"网络错误或超时: {last}", UPSTREAM_FAULT_HINT)
     code = "UPSTREAM_FAULT" if last_is_fault else "UPSTREAM"

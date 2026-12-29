@@ -257,6 +257,7 @@ def main():
 
     run_v05_tests()
     test_bailian_fallback()
+    test_v070_features()
     print(f"\n本地测试结果: PASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
 
@@ -332,10 +333,13 @@ def run_v05_tests():
         os.environ.pop("D3_HOOK_ALWAYS", None)
         out_default = d3_hook.on_user_prompt({"prompt": "帮我把这句话润色得更通顺一点"})
         out_ctx = out_default.get("hookSpecificOutput", {}).get("additionalContext", "")
-        check("UserPromptSubmit 默认无条件注入（纯润色也注入且强调模型自主调用）",
+        check("UserPromptSubmit 默认无条件注入（纯润色也注入且强调 model 自主调用）",
               "tool_call" in out_ctx and "result_review" in out_ctx and "常驻规则" in out_ctx, str(out_default))
+        out_loose = d3_hook.on_user_prompt({"prompt": "这三个方案选哪个更好？"})
+        check("UserPromptSubmit 覆盖旧正则漏掉的泛选择问句", out_loose.get("hookSpecificOutput", {}).get("additionalContext") != "")
         out_internal = d3_hook.on_user_prompt({"prompt": "继续执行下一步", "is_internal_continuation": True})
         check("UserPromptSubmit 内部续跑不重复注入", out_internal == {}, str(out_internal))
+        check("UserPromptSubmit 空 prompt 不注入", d3_hook.on_user_prompt({"prompt": "  "}) == {})
         os.environ["D3_HOOK_ALWAYS"] = "0"
         out_none = d3_hook.on_user_prompt({"prompt": "帮我把这句话润色得更通顺一点"})
         check("D3_HOOK_ALWAYS=0 退回旧正则模式（纯润色不触发）", out_none == {}, str(out_none))
@@ -373,10 +377,10 @@ def run_v05_tests():
         check("否定表达『不用 d3 判』不误拦", d3_hook.on_stop({"session_id": "s4", "transcript_path": p4}) == {})
 
         p4b = write_tr([], "Stop 保留硬拦截：模型只要嘴上说了「用 d3 判一下」却没真调，仍会被打回补调。另外“用 d3 判”也算示例。")
-        check("元讨论引号内示例句不误拦",
+        check("元讨论引号内示例句『「用 d3 判一下」』不误拦（实测误报复现句）",
               d3_hook.on_stop({"session_id": "s4b", "transcript_path": p4b}) == {})
         p4c = write_tr([], "解释完规则了，这一轮我真要让 d3 判一下结论对不对。")
-        check("剥离引号后引号外真实承诺仍拦截",
+        check("剥离引号后，引号外的真实调用承诺仍会被拦截",
               d3_hook.on_stop({"session_id": "s4c", "transcript_path": p4c}).get("_exit2") is True)
 
         # 子进程端到端：exit code = 2 且 stderr 非空、stdout 为合法 JSON
@@ -547,7 +551,7 @@ def test_bailian_fallback():
         # 5) server 审批闸：不批不发、审批单绑定参数、一次性、过期作废
         orig_d3_call = d3.call
         bl_calls = []
-        def fake_bl_call(i, m, qs):
+        def fake_bl_call(i, m, qs, timeout=None, deadline=None):
             bl_calls.append((i, qs))
             return {"model": "decision-model", "provider": "aliyun-bailian",
                     "answers": [{"name": a["name"], "type": "predicate", "probability": 0.95} for a in qs],
@@ -622,6 +626,344 @@ def test_bailian_fallback():
         else:
             os.environ["D3_FALLBACK_API_KEY"] = orig_key_env
         os.environ.pop("D3_NO_CACHE", None)
+
+
+def test_v070_features():
+    """v0.7.0：第一组图片安全/可控压缩/custom图号 + 第二组阿里绑图与预览 + 第三组审批容错与动态截止时间。
+
+    全程本地临时目录与 mock，不发出任何真实网络请求。
+    """
+    import base64
+    import shutil
+    import time
+    import urllib.request
+    from PIL import Image
+    import bailian_client as bl
+
+    print("== v0.7.0 G1: 图片魔数白名单 / 模型可选压缩 / custom 图k 标签 ==")
+    tmp = tempfile.mkdtemp(prefix="d3_v070_img_")
+    p_small = os.path.join(tmp, "small.png")
+    p_big = os.path.join(tmp, "big.png")
+    p_fake_png = os.path.join(tmp, "evil.png")
+    p_json = os.path.join(tmp, "conf.json")
+    p_pdf = os.path.join(tmp, "doc.pdf")
+    Image.new("RGB", (400, 300), (200, 40, 40)).save(p_small, format="PNG")
+    # 随机噪声大图：保证体积 >10MB 且边长 >2048
+    noise_bytes = os.urandom(2500 * 1700 * 3)
+    Image.frombytes("RGB", (2500, 1700), noise_bytes).save(p_big, format="PNG")
+    with open(p_fake_png, "wb") as f:
+        f.write(b'{"not":"an image, extension lies"}')
+    with open(p_json, "w", encoding="utf-8") as f:
+        f.write('{"secret_token": "should-never-be-sent"}')
+    with open(p_pdf, "wb") as f:
+        f.write(b"%PDF-1.4 fake pdf bytes")
+
+    for label, path in [(".png 后缀但非图片魔数被拒", p_fake_png), (".json 配置拒绝", p_json), ("PDF 拒绝直传", p_pdf)]:
+        try:
+            sc._data_url(path)
+            check("G1 " + label, False, "未抛异常")
+        except ValueError as e:
+            check("G1 " + label, "魔数" in str(e) or "图片" in str(e), str(e)[:80])
+
+    url_orig, meta_orig = sc._prepare_image(p_small, mode="original")
+    raw_small = open(p_small, "rb").read()
+    decoded_b64 = base64.b64decode(url_orig.split(",", 1)[1])
+    check("G1 original 模式原图字节逐位不变（不压缩）", meta_orig["action"] == "original" and decoded_b64 == raw_small)
+
+    url_c, meta_c = sc._prepare_image(p_small, mode="compress", max_side=256)
+    check("G1 compress 模式按 image_max_side=256 缩放压缩且体积变小",
+          max(meta_c["size"]) == 256 and meta_c["out_bytes"] < meta_c["orig_bytes"] and meta_c["action"] == "resized_compressed",
+          str(meta_c))
+
+    url_a_small, meta_a_small = sc._prepare_image(p_small, mode="auto")
+    check("G1 auto 模式对正常小图原样直传不压缩", meta_a_small["action"] == "original" and base64.b64decode(url_a_small.split(",", 1)[1]) == raw_small)
+
+    url_a_big, meta_a_big = sc._prepare_image(p_big, mode="auto")
+    check("G1 auto 模式对超大超边限图自动缩压到 max_side 内且明显变小",
+          max(meta_a_big["size"]) <= sc.DEFAULT_IMAGE_MAX_SIDE and meta_a_big["out_bytes"] < meta_a_big["orig_bytes"],
+          str(meta_a_big))
+
+    try:
+        sc._prepare_image(p_big, mode="original")
+        check("G1 original 模式拒绝 >10MB 大图直传", False, "未拒绝")
+    except ValueError as e:
+        check("G1 original 模式拒绝 >10MB 大图直传并提示压缩", "10MB" in str(e) and "compress" in str(e), str(e))
+
+    cb = sc.cu_build({"input": "比较两页", "images": [p_small, p_small],
+                      "questions": [{"type": "predicate", "name": "q1", "instructions": "图1 和图2 哪个更好"}]})
+    parts = cb["messages"][0]["content"]
+    seq = [(p["type"], p.get("text", "")) for p in parts]
+    check("G1 custom 多图插入 图1：/图2： 标签且顺序正确",
+          seq[1] == ("input_text", "图1：") and parts[2]["type"] == "input_image"
+          and seq[3] == ("input_text", "图2：") and parts[4]["type"] == "input_image"
+          and "图1至图2" in seq[0][1], str(seq))
+
+    # server 层图片拒绝时绝不进入 d3.call，压缩时输出 image_info 与摘要回执
+    orig_d3_call = d3.call
+    try:
+        net_calls = []
+        d3.call = lambda *a, **kw: net_calls.append(1)
+        r_bad_img = server.handle_call({"scenario": "custom", "input": "测试", "images": [p_fake_png],
+                                        "questions": [{"type": "predicate", "name": "q", "instructions": "ok?"}]})
+        check("G1 server 拦截伪装图片时返回 BAD_REQUEST 且上游零调用",
+              r_bad_img["structuredContent"]["error"]["code"] == "BAD_REQUEST" and not net_calls)
+
+        d3.call = lambda *a, **kw: {"answers": [{"name": "q", "type": "predicate", "probability": 0.9}],
+                                    "model": "d3-turbo", "usage": {}, "_cached": False}
+        r_comp = server.handle_call({"scenario": "custom", "images": [p_small], "image_mode": "compress", "image_max_side": 256,
+                                     "questions": [{"type": "predicate", "name": "q", "instructions": "图1 红吗"}]})
+        env_c = r_comp["structuredContent"]
+        check("G1 server 返回图片压缩透明回执（摘要 + image_info）",
+              env_c["ok"] and "图片预处理" in r_comp["content"][0]["text"] and len(env_c.get("image_info") or []) == 1
+              and env_c["image_info"][0]["out_bytes"] < env_c["image_info"][0]["orig_bytes"])
+    finally:
+        d3.call = orig_d3_call
+
+    print("== v0.7.0 G2: 阿里图号正则 / 孤儿图与混合题分批 / 预览按题分支估算 ==")
+    for bad_instr in ["第 2 个步骤是否早于第 3 个步骤？", "对比第 1 组和第 2 组实验条件", "第 10 个指标是否达标？", "第 3 种方案优于第 4 种吗"]:
+        got = bl._asset_ids_for_question(0, {"name": "check_logic", "instructions": bad_instr}, 16)
+        check(f"G2 非图序号不误绑图片：{bad_instr}", got == [], str(got))
+    pos_cases = [
+        ("第1页排版是否清晰", [1]),
+        ("图 3 与图 5 是否一致", [3, 5]),
+        ("第 12 张图有无裁切", [12]),
+        ("page 4 layout ok?", [4]),
+        ("图1~图3 哪页最密", [1, 2, 3]),
+    ]
+    for instr, exp_ids in pos_cases:
+        got = bl._asset_ids_for_question(0, {"name": "q_gen", "instructions": instr}, 16)
+        check(f"G2 明确图号正确识别：{instr}", got == exp_ids, f"{got} != {exp_ids}")
+
+    # 4 张图但只点名图1与图2：孤儿 img_3/img_4 绝不塞进 assets 请求
+    tiny = "data:image/png;base64,iVBORw0KGgo="
+    m4 = [{"role": "user", "content": [{"type": "input_image", "image_url": tiny} for _ in range(4)]}]
+    qs2 = [{"type": "predicate", "name": "a1", "instructions": "图1 是否清晰"},
+           {"type": "predicate", "name": "a2", "instructions": "图2 是否清晰"}]
+    plan_orph = bl._plan_requests(None, m4, qs2)
+    all_assets_keys = set()
+    for st in plan_orph:
+        all_assets_keys.update((st.get("media_value") or {}).keys() if st["media_field"] == "assets" else [])
+    check("G2 未被点名的孤儿图不进入 assets 请求、不硬塞给无关题", all_assets_keys == {"img_1", "img_2"}, str(all_assets_keys))
+
+    # 混合题：1 题明确图1、1 题未指图 -> 前者走 assets 只含 img_1，后者单独走共享 images 看到全部图，且答案索引不错位
+    qs_mix = [{"type": "predicate", "name": "only_first", "instructions": "图1 是否有字"},
+              {"type": "predicate", "name": "overall", "instructions": "整体哪一页最清楚"}]
+    m2 = [{"role": "user", "content": [{"type": "input_image", "image_url": tiny}, {"type": "input_image", "image_url": tiny}]}]
+    plan_mix = bl._plan_requests(None, m2, qs_mix)
+    asset_chunks = [s for s in plan_mix if s["media_field"] == "assets"]
+    img_chunks = [s for s in plan_mix if s["media_field"] == "images"]
+    check("G2 混合指图/未指图问题分流：明确题走 assets、未指题走共享 images 全图",
+          len(asset_chunks) == 1 and len(img_chunks) == 1
+          and set(asset_chunks[0]["media_value"].keys()) == {"img_1"}
+          and asset_chunks[0]["orig"] == [0] and img_chunks[0]["orig"] == [1]
+          and len(img_chunks[0]["media_value"]) == 2, str([(s["media_field"], s["orig"]) for s in plan_mix]))
+
+    orig_post_once = bl._post_once
+    orig_no_cache = os.environ.get("D3_NO_CACHE")
+    try:
+        os.environ["D3_NO_CACHE"] = "1"
+        # mock 阿里回传：name 含 only_first 的给 0.91，overall 给 0.22，验证跨批映射回原索引
+        def fake_mixed_post(payload, timeout=60, deadline=None):
+            ans = {}
+            for k, v in payload["questions"].items():
+                ins = v["instructions"]
+                ins_s = ins.get("question", "") if isinstance(ins, dict) else str(ins)
+                ans[k] = {"type": "noul", "noul": 0.91 if "图1" in ins_s else 0.22}
+            return {"model": "decision-model", "answers": ans, "usage": {"input_tokens": 123}, "latency_ms": 30}
+        bl._post_once = fake_mixed_post
+        rmix = bl.call(messages=m2, questions=qs_mix)
+        check("G2 分流分批合并后答案仍严格对应原问题索引",
+              abs(rmix["answers"][0]["probability"] - 0.91) < 1e-6 and abs(rmix["answers"][1]["probability"] - 0.22) < 1e-6,
+              str(rmix["answers"]))
+
+        # 预览估算：同一段 state，1 题与 16 题（未超 16 题 HTTP 批上限）对比
+        state_text = "界面钝化与载流子输运机制分析。" * 300  # 4800 字
+        def mk_qs(n):
+            return [{"type": "predicate", "name": f"c{k}", "instructions": f"第{k}项机理陈述是否与数据一致"} for k in range(n)]
+        o1 = bl.preview_offer(state_text, None, mk_qs(1))
+        o16 = bl.preview_offer(state_text, None, mk_qs(16))
+        check("G2 预览按「每题分支各背一份 state」估算而非只乘 HTTP 批数（16题1批，token 远超 1 题）",
+              o16["bailian_http_requests"] == 1 and o16["est_input_tokens_total"] > 8 * o1["est_input_tokens_total"]
+              and o16["est_input_tokens_total"] < 25 * o1["est_input_tokens_total"],
+              f"o1={o1['est_input_tokens_total']} o16={o16['est_input_tokens_total']}")
+        # 含图片预览：HTTP 批次数与真实 _plan_requests 一致，且图片 token 计入总估算
+        m20 = [{"role": "user", "content": [{"type": "input_text", "text": "20页"}] + [{"type": "input_image", "image_url": tiny} for _ in range(20)]}]
+        q20p = [{"type": "predicate", "name": f"p{i}", "instructions": f"第{i}张图合格吗"} for i in range(1, 21)]
+        o_img = bl.preview_offer(None, m20, q20p)
+        n_real_plan = len(bl._plan_requests(None, m20, q20p))
+        check("G2 含图预览的 HTTP 批次数与真实分批计划精确一致且图片 token 纳入总额",
+              o_img["bailian_http_requests"] == n_real_plan and n_real_plan >= 2
+              and o_img["est_image_tokens_branch_billed"] > 0
+              and o_img["est_input_tokens_total"] > o_img["est_input_tokens_text_only"],
+              str(o_img))
+    finally:
+        bl._post_once = orig_post_once
+        if orig_no_cache is None:
+            os.environ.pop("D3_NO_CACHE", None)
+        else:
+            os.environ["D3_NO_CACHE"] = orig_no_cache
+
+    print("== v0.7.0 G3: 审批容错持久化（成功才消费）与模型动态 timeout_budget_s ==")
+    log_dir_old = os.environ.get("D3_LOG_DIR")
+    tmp_logs = tempfile.mkdtemp(prefix="d3_v070_appr_")
+    os.environ["D3_LOG_DIR"] = tmp_logs
+    server._APPROVAL_STORE_PATH = None
+    server._load_approvals(force=True)
+    orig_d3_call2 = d3.call
+    orig_bl_call2 = server.bl.call
+    orig_has_key2 = server.bl.has_api_key
+    secret_input = "机密演讲稿未公开段落 XYZ987"
+    base_qs = [{"type": "predicate", "name": "ok", "instructions": "是否成立"}]
+    base_args = {"scenario": "custom", "input": secret_input, "questions": base_qs}
+
+    def fake_ustc_down(*a, **kw):
+        raise d3.D3Error("UPSTREAM_FAULT", "科大网关故障模拟", "自行判断")
+
+    def fake_ali_ok(i, m, qs, timeout=None, deadline=None):
+        return {"model": "decision-model", "provider": "aliyun-bailian",
+                "answers": [{"name": q["name"], "type": "predicate", "probability": 0.88} for q in qs],
+                "usage": {"input_tokens": 100}, "bailian_requests": 1, "_cached": False}
+
+    try:
+        d3.call = fake_ustc_down
+        server.bl.has_api_key = lambda: True
+        server.bl.call = fake_ali_ok
+        os.environ.pop("D3_NO_CACHE", None)
+
+        # 1. 缺 quote / 改参数被拒均不销毁审批单，原参数带合法 quote 仍可成功
+        r_iss = server.handle_call(dict(base_args, request_aliyun=True))
+        aid1 = r_iss["structuredContent"]["error"]["fallback_offer"]["approval_id"]
+        rb_noq = server.handle_call(dict(base_args, fallback_approval_id=aid1, user_consent_quote=""))
+        check("G3 缺同意原话拒绝但未销毁审批单", rb_noq["structuredContent"]["error"]["code"] == "FALLBACK_APPROVAL_INVALID")
+        rb_tamp = server.handle_call(dict(base_args, input=secret_input + "篡改", fallback_approval_id=aid1, user_consent_quote="批准"))
+        check("G3 参数篡改拒绝但未销毁审批单", rb_tamp["structuredContent"]["error"]["code"] == "FALLBACK_APPROVAL_INVALID")
+        rok1 = server.handle_call(dict(base_args, fallback_approval_id=aid1, user_consent_quote="批准走阿里"))
+        check("G3 同一张审批单在补正 quote/恢复原参数后无需重批即可成功", rok1["structuredContent"]["ok"] is True)
+        # 成功后立即作废
+        rre = server.handle_call(dict(base_args, fallback_approval_id=aid1, user_consent_quote="批准走阿里"))
+        check("G3 成功消费后审批单立即作废不可复用", rre["structuredContent"]["error"]["code"] == "FALLBACK_APPROVAL_INVALID")
+
+        # 2. 网络失败不消耗审批单，可在原有效期内直接重试，且允许调大 timeout_budget_s（不入指纹）
+        n_bl_calls = [0]
+        def fail_once_then_ok(i, m, qs, timeout=None, deadline=None):
+            n_bl_calls[0] += 1
+            if n_bl_calls[0] == 1:
+                raise d3.D3Error("UPSTREAM_FAULT", "阿里网络超时模拟", "稍后重试")
+            # 校验 server 确实传了 deadline 与按预算收敛的 timeout
+            assert deadline is not None and timeout is not None and timeout <= 90
+            return fake_ali_ok(i, m, qs, timeout=timeout, deadline=deadline)
+        server.bl.call = fail_once_then_ok
+        r2_iss = server.handle_call(dict(base_args, request_aliyun=True, timeout_budget_s=30))
+        aid2 = r2_iss["structuredContent"]["error"]["fallback_offer"]["approval_id"]
+        r2_fail = server.handle_call(dict(base_args, fallback_approval_id=aid2, user_consent_quote="批准换阿里", timeout_budget_s=30))
+        e2 = r2_fail["structuredContent"]["error"]
+        check("G3 阿里网络失败返回 approval_retryable=True 且不消耗审批单",
+              r2_fail["structuredContent"]["ok"] is False and e2.get("approval_retryable") is True and e2.get("approval_attempts_left") == 2)
+        r2_retry = server.handle_call(dict(base_args, fallback_approval_id=aid2, user_consent_quote="批准换阿里", timeout_budget_s=120))
+        check("G3 沿用原审批单+原同意原话仅调大 timeout_budget_s 重试成功",
+              r2_retry["structuredContent"]["ok"] is True and n_bl_calls[0] == 2
+              and r2_retry["structuredContent"].get("timeout_budget_s") == 120.0, str(r2_retry["structuredContent"]))
+
+        # 3. 重启持久化：清内存强制从磁盘恢复，且磁盘文件不含输入原文/同意原话，恢复后仍可用
+        server.bl.call = fake_ali_ok
+        r3_iss = server.handle_call(dict(base_args, request_aliyun=True))
+        aid3 = r3_iss["structuredContent"]["error"]["fallback_offer"]["approval_id"]
+        store_path = os.path.join(tmp_logs, "aliyun_approvals.json")
+        raw_store = open(store_path, encoding="utf-8").read()
+        check("G3 审批单持久化文件存在且不含判断原文与同意原话",
+              os.path.isfile(store_path) and secret_input not in raw_store and "批准走阿里" not in raw_store and "user_consent_quote" not in raw_store)
+        server._APPROVALS.clear()
+        server._APPROVAL_STORE_PATH = None  # 模拟 MCP 进程重启后内存清空
+        r3_after_restart = server.handle_call(dict(base_args, fallback_approval_id=aid3, user_consent_quote="重启前用户已批准的原话"))
+        check("G3 模拟进程重启后从磁盘恢复审批单并正常执行成功", r3_after_restart["structuredContent"]["ok"] is True)
+
+        # 4. 最大尝试次数封顶防无限重发：持续网络失败最多调阿里 MAX_APPROVAL_ATTEMPTS 次，第 4 次直接拒在本地
+        always_fail_n = [0]
+        def always_net_fail(i, m, qs, timeout=None, deadline=None):
+            always_fail_n[0] += 1
+            raise d3.D3Error("UPSTREAM_FAULT", "持续网络失败", "稍后重试")
+        server.bl.call = always_net_fail
+        r4_iss = server.handle_call(dict(base_args, request_aliyun=True))
+        aid4 = r4_iss["structuredContent"]["error"]["fallback_offer"]["approval_id"]
+        a4_args = dict(base_args, fallback_approval_id=aid4, user_consent_quote="批准一次")
+        outs4 = [server.handle_call(dict(a4_args)) for _ in range(4)]
+        check("G3 同一审批单最大尝试 3 次封顶、第 4 次不再外发阿里",
+              always_fail_n[0] == server.MAX_APPROVAL_ATTEMPTS
+              and outs4[0]["structuredContent"]["error"].get("approval_retryable") is True
+              and outs4[2]["structuredContent"]["error"].get("approval_retryable") is False
+              and outs4[3]["structuredContent"]["error"]["code"] == "FALLBACK_APPROVAL_INVALID",
+              f"bl_calls={always_fail_n[0]}")
+
+        # 5. timeout_budget_s 参数校验与 d3_client 硬截止行为
+        d3.call = fake_ali_ok
+        check("G3 timeout_budget_s 越界（3s / 999s）在本地 BAD_REQUEST 拦截",
+              server.handle_call(dict(base_args, timeout_budget_s=3))["structuredContent"]["error"]["code"] == "BAD_REQUEST"
+              and server.handle_call(dict(base_args, timeout_budget_s=999))["structuredContent"]["error"]["code"] == "BAD_REQUEST")
+        seen_kw = {}
+        def cap_d3(i, m, qs, timeout=None, deadline=None):
+            seen_kw.update(timeout=timeout, deadline=deadline)
+            return fake_ali_ok(i, m, qs, timeout=timeout, deadline=deadline)
+        d3.call = cap_d3
+        r_b45 = server.handle_call(dict(base_args, timeout_budget_s=45))
+        check("G3 server 将模型传入的 45s 预算换算成 deadline 与单次 timeout 传给客户端",
+              r_b45["structuredContent"]["ok"] and seen_kw["timeout"] == 45
+              and 38.0 < (seen_kw["deadline"] - time.monotonic()) <= 45.5, str(seen_kw))
+
+        # d3_client 直连单测：urlopen 每次慢超时但 budget 只有 0.5s -> 不得跑满 90s*3，须迅速抛 TIMEOUT_BUDGET
+        orig_urlopen = urllib.request.urlopen
+        orig_req_times = list(d3._REQ_TIMES)
+        orig_env_no_cache = os.environ.get("D3_NO_CACHE")
+        os.environ["D3_NO_CACHE"] = "1"
+        orig_ustc_env = os.environ.get("D3_API_KEY")
+        os.environ["D3_API_KEY"] = "sk-test-dummy-key"
+        try:
+            d3._REQ_TIMES.clear()
+            def slow_timeout(req, timeout=None):
+                time.sleep(0.15)
+                raise TimeoutError("simulated socket timeout")
+            urllib.request.urlopen = slow_timeout
+            t_s = time.monotonic()
+            try:
+                orig_d3_call2(input_text="截止时间单测", questions=[{"type": "predicate", "name": "q", "instructions": "ok"}],
+                        timeout=90, deadline=time.monotonic() + 0.5)
+                check("G3 d3_client 超预算快速抛 TIMEOUT_BUDGET", False, "未抛异常")
+            except d3.D3Error as e:
+                el = time.monotonic() - t_s
+                check("G3 d3_client 超预算快速抛 TIMEOUT_BUDGET（远小于旧版 334s）",
+                      e.code == "TIMEOUT_BUDGET" and el < 1.5, f"code={e.code} elapsed={el:.2f}s")
+
+            # 限流器长等待同样受 deadline 约束，不睡满 60s
+            d3._REQ_TIMES[:] = [time.monotonic()] * d3._RATE_LIMIT_PER_MIN
+            t_t = time.monotonic()
+            try:
+                d3._throttle(deadline=time.monotonic() + 5.0)
+                check("G3 限流器等待超出剩余预算时立即抛 TIMEOUT_BUDGET", False)
+            except d3.D3Error as e:
+                check("G3 限流器等待超出剩余预算时立即抛 TIMEOUT_BUDGET（<0.2s）",
+                      e.code == "TIMEOUT_BUDGET" and (time.monotonic() - t_t) < 0.2)
+        finally:
+            urllib.request.urlopen = orig_urlopen
+            d3._REQ_TIMES[:] = orig_req_times
+            if orig_env_no_cache is None:
+                os.environ.pop("D3_NO_CACHE", None)
+            else:
+                os.environ["D3_NO_CACHE"] = orig_env_no_cache
+            if orig_ustc_env is None:
+                os.environ.pop("D3_API_KEY", None)
+            else:
+                os.environ["D3_API_KEY"] = orig_ustc_env
+    finally:
+        d3.call = orig_d3_call2
+        server.bl.call = orig_bl_call2
+        server.bl.has_api_key = orig_has_key2
+        if log_dir_old is None:
+            os.environ.pop("D3_LOG_DIR", None)
+        else:
+            os.environ["D3_LOG_DIR"] = log_dir_old
+        server._APPROVAL_STORE_PATH = None
+        server._load_approvals(force=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(tmp_logs, ignore_errors=True)
 
 
 if __name__ == "__main__":

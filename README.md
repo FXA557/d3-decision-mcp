@@ -22,7 +22,7 @@
 
 ---
 
-## 2. 满足的功能（v0.6.0）
+## 2. 满足的功能（v0.7.0）
 
 ### 2.1 单一 MCP 工具 `d3_decide`
 
@@ -34,11 +34,13 @@
 | `result_review` | 结果正确性/自洽性/达标度，支持 `checks=[...]` 多假设证伪 |
 | `next_step` | 下一步动作建议 |
 | `prioritize` | 优先级排序（score / pairwise） |
-| `image_check` | 图片裁剪质检（本地路径数组） |
-| `custom` | 任意 `predicate / choice / score` 组合，或加载 `templates.json` 模板（`template` + `params` + `expect`） |
+| `image_check` | 图片裁剪质检（本地路径数组，支持 `image_mode`） |
+| `custom` | 任意 `predicate / choice / score` 组合，或加载 `templates.json` 模板（`template` + `params` + `expect`）；多图自动加「图k：」编号标签 |
 
 - `expect` 声明某项期望值（如 `yes` / `no`），实际违背时自动进入 `flags` 与 `[必须处理]`。
 - 拒绝 `box / track` 等当前网关不支持的题型；`custom` 单请求最多 64 问、16 张图。
+- **图片安全与可控压缩（v0.7.0）**：`image_mode=auto|original|compress`（默认 `auto` 仅 >1.5MB 或 >2048px 才压，`compress` 强制缩到 `image_max_side`）+ `image_max_side`（256–4096，默认 1568），由模型决定是否压缩；三种模式都强制文件头魔数白名单（PNG/JPEG/WebP/BMP/GIF/TIFF）+ Pillow 实解码 + 像素上限校验，伪装 `.png` 的非图片或 PDF 直接拒绝不外发，返回附 `image_info` 与摘要回执说明是否真的压了。
+- **动态超时预算（v0.7.0）**：`timeout_budget_s`（5–600 秒，默认总上限 180s）由模型按题数/图数/文本量预估合适的总墙钟截止时间；限流排队、重试退避、单次 socket 超时都受同一 `deadline` 约束，超预算返回 `TIMEOUT_BUDGET` 且不自动触发备用外发。
 
 ### 2.2 触发 Hooks（`hooks/d3_hook.py` + `install_hooks.py`）
 
@@ -51,10 +53,11 @@
 ### 2.3 备用通道与强制审批闸
 
 - 触发条件：主通道返回 `UPSTREAM_FAULT`（含 404 路由下线）/ `UPSTREAM` / `RATE_LIMIT` / `INPUT_TOO_LONG`，**且**本机已配置备用通道密钥；或调用方主动传 `request_aliyun=true`。
-- 服务端返回 `FALLBACK_APPROVAL_REQUIRED` + 一次性 `approval_id`（`ap_` + 24 hex，TTL 600 s，绑定 `scenario` 与输入 JSON 指纹 SHA256-12），并附本地计算的外发预览（字数/图数/题数/费用估算）。**此阶段零字节外发**。
-- 执行条件：业务参数一字不改 + 出示 `fallback_approval_id` + `user_consent_quote`（用户在对话中真实同意的原话，≥2 字且非 `yes/true` 占位）。审批单**先 pop 再校验**，出示即作废；输入被改、过期、复用均返回 `FALLBACK_APPROVAL_INVALID` 且零外发。
+- 服务端返回 `FALLBACK_APPROVAL_REQUIRED` + 审批单 `approval_id`（`ap_` + 24 hex，TTL 600 s，绑定 `scenario` 与输入 JSON 指纹 SHA256-12），并附本地计算的外发预览（字数/图数/题数/HTTP 批次数与含图费用估算）。**此阶段零字节外发**。
+- 执行条件（v0.7.0 状态机）：原业务参数一字不改（`timeout_budget_s` 执行预算除外）+ `fallback_approval_id` + `user_consent_quote`（真实同意原话，≥2 字且非 `yes/true` 占位）。**只有备用调用成功返回才消费作废审批单**；网络超时/限流/上游故障/预算超时未成功失败时保留审批单，可直接沿用原单与原 quote 重试（返回 `approval_retryable` 等字段）；缺 quote 或参数篡改被拒也不毁原单。**防滥用仍封顶**：同单最多尝试 3 次、不越过 10 分钟 TTL，成功后复用或过期一律 `FALLBACK_APPROVAL_INVALID` 且零外发。
+- 审批单哈希与元数据原子落盘到日志目录 `aliyun_approvals.json`（**不存原文、图片或同意原话**），重启 server 不丢未过期审批单，崩溃遗留的 `inflight` 锁自动释放。
 - 备用结果标注 `provider="aliyun-bailian"`，摘要首行写明来源、HTTP 批次数与输入 token 数，避免把备用通道结果误当主通道结果。
-- 适配器实现：纯标准库 `bailian_client.py`；16 题/请求自动分片；单图走 `images`，多图走 `assets` 按题绑图；401 自动回退试一次不带 Bearer；按官方 `error_code` 白名单判断可重试错误。
+- 适配器实现：`bailian_client.py`（运行时零三方依赖，图片头估算尺寸可用 Pillow）；16 题/请求自动分片并按原始题下标合并；单图走 `images`，多图走 `assets` 按题绑图（只认 `图k/第k页/第k张` 等明确图号，**不把「第2个步骤」当图号**；孤儿图不硬塞给无关题，未指图题单独走共享 `images` 批）；401 自动回退试一次不带 Bearer。
 
 ### 2.4 运维与自检
 
@@ -63,7 +66,7 @@
 | `doctor.py` | 离线配置体检；`--live` 只测主通道、**不碰备用通道**；仅显式 `--live-aliyun` 才发最小算术题验证备用连通 |
 | `stats.py` | 审计统计（provider 分布、成功率、审批签发/执行次数；待审批不计入失败率） |
 | `audit.py` | JSONL 审计；默认不记原文只记输入 hash，2 MB 轮转；**日志开关变量** `=1` 可关，**日志预览开关变量** `=1` 才记预览 |
-| `test_local.py` | **80 项**离线 mock 测试（审批闸、分片、绑图、故障映射等），全程不打真实网络 |
+| `test_local.py` | **124 项**离线 mock 测试（审批闸、分片、绑图、图片魔数与压缩、预览校准、动态超时、故障映射等），全程不打真实网络 |
 | `test_smoke.py` | 真实网关端到端冒烟测试（握手、场景、负例），会消耗实际请求 |
 
 ---
@@ -71,18 +74,20 @@
 ## 3. 优点（设计取舍与实测）
 
 1. **安全边界写进服务端，不靠提示词自觉**：审批闸在 `server.py` 内强制执行，模型无法自行构造有效 `approval_id`，也不允许拿一次审批无限重发；审批待决/拒绝均零外发。
-2. **零第三方依赖、单文件可审计**：除可选 PIL（图片转码）外只用 Python 标准库，方便部署在离线或受限环境。
+2. **轻依赖、可审计**：纯文本判断与审批逻辑只用 Python 标准库；仅在传入 `images` 时用 Pillow 做安全实解码与缩放压缩（未装 Pillow 时传图会收到明确 `BAD_REQUEST` 提示，不会静默崩进程），方便部署在受限环境。
 3. **故障判定与格式错误分离**：把网关侧 404 空正文映射为 `UPSTREAM_FAULT` 而非 `BAD_REQUEST`，明确提示"禁止改 questions 格式反复重试"，避免无效重试放大故障。
 4. **可溯源、可统计**：每次调用留审计记录，备用通道结果在摘要首行显式标注来源与 token 数。
 5. **实测性能（2026-12-29，真实接口）**：
    - 备用连通测试：`model=decision-model`，**972 ms**，186 input tokens，算术判断 `P(ok)=0.9898`、选择题 `15%` 均正确（高置信度，来自 `doctor.py --live-aliyun` 实测）。
    - PPT 全量评审补跑：**44 次调用全成功、25.9 s**，总输入约 17 万 tokens（原价 0.3 元/百万输入 token 计约 ¥0.05）；P4 方案终审 `pass`，6 条假问题假设 `confirmed_problems = 0`。
-   - 本地回归：**80/80 PASS**。
+   - 本地离线回归：**124/124 PASS**。
+   - 审批与超时韧性（v0.7.0）：网络抖动不再烧掉一张用户批准过的审批单，重启 MCP 也不丢单；`timeout_budget_s` 把最坏等待从约 334s 收紧到模型设定的预算内。
 6. **已知边界（不藏坑）**：
    - 主通道 `choice` 阈值（0.70 / 0.40）按 d3-turbo 校准；备用通道 confidence 口径可能不同，出现 `unsure` 偏多属偏保守方向，迁移时需按实测重新校准。
-   - 审批单存在 MCP 进程内存里，**重启 server 即失效**，需重新申请。
-   - 备用侧 `usage.input_tokens` 疑似按"每个问题分支各自读一遍完整输入后累加"（中置信度推断：1 图 4 问恒返回 2625 tokens；9811 字 16 题单 HTTP 请求返回 108,293 tokens），因此 `preview_offer` 的纯文本估算在多题单批时会低估，单价虽低但要有预期。
-   - 多图 `assets` 按"本批图片序号"匹配题干里的"第 N 页"，跨批页码可能错绑；重要视觉审稿建议**逐页单图提问**。
+   - 审批单防滥用上限仍在：同单最多尝试 3 次且 TTL 10 分钟；`user_consent_quote` 服务端只校验非空与哈希绑定，无法密码学独立证明这就是用户原话，仍依赖模型遵守「先问用户」纪律与审计日志留痕。
+   - 备用侧费用预览（v0.7.0 已修正）：按「Σ每题分支 `1.7×state_tokens + 1.5×question_tokens`」校准文本（经 3 组真实 usage 验证误差 <1%），图片 token 按尺寸 `ceil(w/28)×ceil(h/28)` 估算；**仍是经验校准值而非账单承诺**，多题分支计费本身较贵，费用随题数近似线性增长。
+   - v0.7.0 新增的审批容错/图片压缩/动态截止时间逻辑已通过本地 mock 回归，但在真实备用接口上的端到端重试验证尚未跑（需用户显式授权后再测）。
+   - 重要视觉审稿建议把问题写具体（明确 `图k` + 具体假设，或逐页单图提问）；`prioritize` 等排序判断对 `items` 描述的措辞侧重较敏感。
 
 ---
 
@@ -168,7 +173,7 @@ python doctor.py --live-aliyun
 
 ### 4.4 迁移验收表
 
-- [ ] `python test_local.py` → `PASS=80 FAIL=0`
+- [ ] `python test_local.py` → `PASS=124 FAIL=0`
 - [ ] `python doctor.py` → 无 `fail`（hooks 两项 `warn` 表示未装，属正常可选项）
 - [ ] `mcp.json` 中 `command` 指向真实存在的 Python，`args[0]` 指向真实存在的 `server.py`
 - [ ] 完全重启客户端、信任并启用 `d3-decision`、**新开会话**
@@ -214,7 +219,7 @@ test_smoke.py        离线冒烟测试
 同时解决两个工程问题：① 主模型"想到要用却没真正调用"；② 主通道故障时不能静默把数据转发给第三方。
 
 ## 硬性技术约束
-- Python ≥ 3.10，运行时只用标准库（图片转码可选用 Pillow），不引入 requests / pydantic / fastmcp。
+- Python ≥ 3.10，文本与审批逻辑只用标准库（图片安全解码/缩放用 Pillow，缺 Pillow 时传图须返回清晰 ValueError/BAD_REQUEST），不引入 requests / pydantic / fastmcp。
 - 协议：MCP stdio JSON-RPC（initialize / tools/list / tools/call），对外只暴露一个工具 d3_decide。
 - 所有配置项一律使用通用变量名，以 <主通道密钥变量> / <主通道端点变量> / <备用通道密钥变量> /
   <业务空间变量> / <日志目录变量> 等占位描述；禁止在代码注释、文档、README 或示例中写死具体环境变量名、
@@ -234,24 +239,35 @@ expect 声明的期望被违背时自动进入 flags 与 must_resolve。
   提供 --install / --uninstall / --status 幂等安装器，改前自动备份 settings.json；
   提供停用开关与"只记日志不拦截"模式开关。
 
+## 图片安全、可控压缩与动态截止时间
+- image_check / custom 传 images 支持 image_mode=auto|original|compress（默认 auto，由模型决定是否压缩）
+  与 image_max_side（256–4096，默认 1568）；三种模式都强制文件头魔数白名单与 Pillow 实解码校验，
+  非图片文件（含改名成 .png 的文本或 PDF）一律拒绝外发；custom 多图插入「图k：」标签并返回 image_info。
+- 支持可选 timeout_budget_s（5–600 秒，默认总上限 180s）：限流等待、重试退避与单次超时共享同一
+  monotonic 绝对 deadline，超预算抛 TIMEOUT_BUDGET（不改格式重试，也不自动触发备用外发）。
+
 ## 备用通道与强制审批闸（安全边界写进服务端，不靠提示词自觉）
 - 只有在主通道返回 UPSTREAM_FAULT（含 404 空正文，须映射为 UPSTREAM_FAULT 而非 BAD_REQUEST，
   并明确禁止改格式重试）/ UPSTREAM / RATE_LIMIT / INPUT_TOO_LONG，且已配置备用密钥时，
-  才签发一次性审批单 FALLBACK_APPROVAL_REQUIRED；调用方主动请求走备用时同样先审批。
-- 审批单：ap_ + 24 hex，TTL 600 s，绑定 scenario 与输入 JSON 指纹 SHA256-12，存在进程内存。
-- 审批阶段零字节外发，只返回本地计算的外发预览（字数/图数/题数/费用估算）。
-- 执行条件：业务参数一字不改 + fallback_approval_id + user_consent_quote（用户真实同意原话，
-  ≥2 字且非 yes/true 占位）。必须先 pop 再校验，出示即作废；篡改、过期、复用一律
-  FALLBACK_APPROVAL_INVALID 且零外发。
+  才签发审批单 FALLBACK_APPROVAL_REQUIRED；调用方主动请求走备用时同样先审批。
+- 审批单：ap_ + 24 hex，TTL 600 s，绑定 scenario 与输入 JSON 指纹（SHA256 摘要）；
+  元数据持久化到日志目录 JSON（只存哈希与状态，不落原文/图片/同意原话），重启后恢复未过期单并复位 inflight 锁。
+- 审批阶段零字节外发，只返回本地计算的外发预览：HTTP 批次数取真实分批计划长度，输入 token 按
+  「Σ每题分支 (1.7×state_tokens + 1.5×question_tokens)」校准估算并纳入图片 token，给出总价估算。
+- 执行条件：原业务参数一字不改（timeout_budget_s 不参与业务哈希）+ fallback_approval_id + user_consent_quote
+  （用户真实同意原话，≥2 字且非 yes/true 占位）。只有备用调用成功才标记 consumed 消费审批单；
+  网络/超时/限流未成功失败不消耗审批单、返回 approval_retryable 允许原单重试；缺 quote 或篡改被拒也不毁单；
+  同单最多尝试 3 次防无限重发。篡改、过期、成功后再复用一律 FALLBACK_APPROVAL_INVALID 且零外发。
 - 备用结果必须在摘要首行标注 provider 与 token 数，不得伪装成主通道结果。
 
 ## 备用协议适配要点
 - 题型映射：predicate → noul（noul 转 probability）；choice → choice（criteria 为 {值: 描述}，
   返回 probabilities 字典转列表）；score → score（0 起期望档位分）。
-- 16 题/请求自动分片并合并、累加 input_tokens；单图走 images，多图走 assets 按题绑图，
-  保证每个 asset 至少被引用一次、每请求 ≤16 asset、每题 ≤4 图。
+- 16 题/请求自动分片并合并（按原始下标回填答案）、累加 input_tokens；单图走 images，多图走 assets 按题绑图，
+  图号匹配只认「图k / 第k页 / 第k张 / page k」等明确图号，不得把「第2个步骤」误当图2；
+  孤儿图不硬塞给无关题，未指图题分流到共享 images 批次；保证被发送 asset 均被整串引用、每请求 ≤16 asset、每题 ≤4 图。
 - 鉴权默认 Bearer，遇 401 自动回退试一次不带 Bearer；可重试错误按官方 error_code 白名单判断。
-- 视觉审稿重要经验：多图跨批按序号绑图可能错配，建议逐页单图提问。
+- 视觉审稿重要经验：优先写具体到图号的具体假设，或逐页单图提问。
 
 ## 审计与运维
 - JSONL 审计：默认只记输入 hash 不记原文，2 MB 轮转，提供关闭开关与调试预览开关；
@@ -260,9 +276,10 @@ expect 声明的期望被违背时自动进入 flags 与 must_resolve。
 - stats.py 按 provider 与审批统计，待审批不计入失败率。
 
 ## 测试与验收（全部离线，不打真实网络）
-- 提供 ≥80 项 mock 测试，覆盖审批闸（签发/执行/篡改/过期/复用/缺同意原话）、
-  分片与合并、assets 绑图校验、404 故障映射、hooks 意图识别与防死循环、审计隐私等。
-- 验收命令：python test_local.py（PASS=80 FAIL=0）、python doctor.py（无 fail）、
+- 提供 ≥120 项 mock 测试，覆盖审批闸（签发/执行/篡改/过期/成功后复用/缺同意原话不毁单/网络失败原单重试/重启恢复/3 次封顶/落盘无原文）、
+  图片魔数白名单与 auto/original/compress 三档、custom 图k 标签、非图序号不误绑与孤儿图策略、预览按题分支估算、
+  timeout_budget_s 截止行为、分片与合并、404 故障映射、hooks 意图识别与防死循环、审计隐私等。
+- 验收命令：python test_local.py（PASS=124 FAIL=0）、python doctor.py（在本机已按文档配置好通用变量时无 fail）、
   python install_hooks.py --status；在线连通测试须由用户本人显式授权后单独执行。
 - 交付前扫描：不得残留真实密钥、审批单号、用户同意原话、具体环境变量名、个人信息或历史备份目录。
 

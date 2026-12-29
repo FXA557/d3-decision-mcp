@@ -112,9 +112,9 @@ def check_all(live: bool = False, live_aliyun: bool = False) -> dict:
 
     # 7. 阿里备用通道配置（只查 Key 是否存在与域名，绝不主动发阿里请求，除非显式传 live_aliyun）
     if bl.has_api_key():
-        add("阿里备用 Key（D3_FALLBACK_API_KEY / D3_FALLBACK_API_KEY）", "ok", f"已配置（长度 {len(bl.api_key())}，未打印明文；环境或注册表读取）")
+        add("阿里备用 Key（D3_FALLBACK_API_KEY）", "ok", f"已配置（长度 {len(bl.api_key())}，未打印明文；环境或注册表读取）")
     else:
-        add("阿里备用 Key（D3_FALLBACK_API_KEY / D3_FALLBACK_API_KEY）", "warn", "未配置（不影响科大主通道；配置后故障时才可用阿里审批备用）")
+        add("阿里备用 Key（D3_FALLBACK_API_KEY）", "warn", "未配置（不影响科大主通道；配置后故障时才可用阿里审批备用）")
     add("阿里备用端点（仅配置检查）", "ok", bl.endpoint_url() + "（授权需每次经用户审批，MCP 绝不自动外发）")
 
     if live_aliyun:
