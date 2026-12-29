@@ -69,13 +69,39 @@ class D3Error(Exception):
         return d
 
 
+def _reg_env(name: str) -> str | None:
+    """进程环境变量缺失时回退读 Windows 用户/系统级注册表环境变量。
+
+    MCP 子进程可能继承早于系统变量写入的父进程环境；注册表回退使
+    用户级/系统级变量设置后无需反复改客户端配置即可生效（与备用通道一致）。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        for hive, path in (
+            (winreg.HKEY_CURRENT_USER, "Environment"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ):
+            try:
+                with winreg.OpenKey(hive, path) as k:
+                    v, _ = winreg.QueryValueEx(k, name)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip().strip('"').strip("'").strip()
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return None
+
+
 def api_key() -> str:
-    """从通用配置变量读取主通道 API Key。"""
-    key = os.environ.get("D3_API_KEY")
+    """从通用配置变量读取主通道 API Key：进程变量 → 当前用户注册表 → 系统注册表。"""
+    key = os.environ.get("D3_API_KEY") or _reg_env("D3_API_KEY")
     if not key:
         raise D3Error(
             "AUTH",
-            "未找到 API Key：主通道密钥变量为空",
+            "未找到 API Key：主通道密钥变量为空（含注册表回退）",
             "在客户端 MCP 配置的该 server 条目中注入主通道密钥变量，或设置系统变量",
         )
     return key
