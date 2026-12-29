@@ -2,8 +2,11 @@
 """d3_hook.py — WorkBuddy Hooks：让 d3-decision 在该触发时真的被触发。
 
 支持事件（通过 stdin JSON 的 hook_event_name 分发）：
-  1) UserPromptSubmit：本地正则识别用户请求中的判断意图，注入 additionalContext
-     提示合适的 scenario 与参数模板。只匹配规则、不调 API，耗时 <10ms。
+  1) UserPromptSubmit：默认「无条件触发」——每条真实用户消息都注入 additionalContext，
+     要求模型自主发起 d3_decide（不等用户点名），重点覆盖工具调用判断 tool_call 与
+     结果判断复核 result_review；正则命中场景作为附加建议一并给出。
+     内部续跑（is_internal_continuation=True）跳过，避免 Stop 续跑重复叠加。
+     设 D3_HOOK_ALWAYS=0 可退回旧的「仅本地正则命中才注入」模式。不调 API，耗时 <10ms。
   2) Stop：检查本轮 transcript——若模型在回复中明确表达了要用 d3/决策模型判断
      （或写出 d3_decide(...) 调用），但本轮实际没有发起 d3_decide 工具调用，
      则以退出码 2 + stderr 反馈给模型，要求它补调（或明确说明为何不调用）。
@@ -12,6 +15,7 @@
 
 环境变量开关：
   D3_HOOK_DISABLE=1        完全停用（立即退出 0）
+  D3_HOOK_ALWAYS=0         UserPromptSubmit 退回正则匹配模式（默认 1=无条件注入）
   D3_HOOK_MODE=remind      Stop 只记日志不拦截（默认 enforce）
 """
 from __future__ import annotations
@@ -102,6 +106,18 @@ def _extract_text(content) -> str:
     return "\n".join(parts)
 
 
+_FENCED_CODE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE = re.compile(r"`[^`\n]*`")
+
+
+def strip_quoted_code(text: str) -> str:
+    """剥离围栏代码块与行内代码，避免『解释/引用 d3_decide(...)』被当成调用承诺。
+
+    只用于 Stop 意向判定，不影响 transcript 中 function_call 的检测。
+    """
+    return _INLINE_CODE.sub(" ", _FENCED_CODE.sub(" ", text or ""))
+
+
 def parse_turn_from_transcript(transcript_path: str):
     """读取 transcript 尾部，返回 (turn_key, 本轮 assistant 输出文本, 本轮是否调过 d3_decide)。"""
     if not transcript_path or not os.path.exists(transcript_path):
@@ -142,6 +158,16 @@ def parse_turn_from_transcript(transcript_path: str):
             name = str(e.get("name") or "")
             if "d3_decide" in name or "d3-decision" in name:
                 d3_called = True
+            elif name in ("DeferExecuteTool", "ToolSearch"):
+                # 延迟加载工具在 transcript 中记为包装器名，真实 MCP 工具名在 arguments.toolName 里
+                raw_args = e.get("arguments")
+                try:
+                    args_obj = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except Exception:
+                    args_obj = {}
+                inner = str(args_obj.get("toolName") or args_obj.get("tool_name") or "")
+                if "d3_decide" in inner or "d3-decision" in inner:
+                    d3_called = True
         elif t == "message" and e.get("role") == "assistant":
             txt = _extract_text(e.get("content")).strip()
             if txt:
@@ -153,22 +179,53 @@ def on_user_prompt(payload: dict) -> dict:
     prompt = str(payload.get("prompt") or "")
     if not prompt.strip():
         return {}
+    # 内部续跑（工具结果回填自动继续 / Stop 拦截后的续跑）不重复注入，避免每个 agent step 叠加
+    if payload.get("is_internal_continuation"):
+        return {}
+
     hits = []
     for rule_id, scenario, pattern, arg_hint in TRIGGER_RULES:
         if re.search(pattern, prompt, re.I):
             hits.append((rule_id, scenario, arg_hint))
         if len(hits) >= 2:
             break
-    if not hits:
-        return {}
-    audit.log("hook", {"event": "UserPromptSubmit", "action": "suggest",
+
+    always = os.environ.get("D3_HOOK_ALWAYS", "1").strip() != "0"
+    if not always:
+        if not hits:
+            return {}
+        audit.log("hook", {"event": "UserPromptSubmit", "action": "suggest", "mode": "regex",
+                           "rules": [h[0] for h in hits], "scenarios": [h[1] for h in hits]})
+        lines = [f"- 若需客观概率/排序依据而非纯直觉，可调用 d3_decide({h[2]})。" for h in hits]
+        ctx = ("[d3 触发提示·本地hook自动注入，非用户原话] 本次输入命中场景："
+               + "、".join(h[0] for h in hits) + "。\n" + "\n".join(lines)
+               + "\n注意：d3 只给概率与选项不给理由；若任务简单/纯生成写作/你正在调试 d3 本身，可直接忽略本提示。")
+        return {"continue": True, "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}
+
+    # 无条件模式：不猜用户措辞，直接把「模型自主调用 d3」作为常驻规则注入模型上下文
+    audit.log("hook", {"event": "UserPromptSubmit", "action": "suggest", "mode": "always",
                        "rules": [h[0] for h in hits], "scenarios": [h[1] for h in hits]})
-    lines = []
-    for _rid, sc_name, hint in hits:
-        lines.append(f"- 若需客观概率/排序依据而非纯直觉，可调用 d3_decide({hint})。")
-    ctx = ("[d3 触发提示·本地hook自动注入，非用户原话] 本次输入命中场景："
-           + "、".join(h[0] for h in hits) + "。\n" + "\n".join(lines)
-           + "\n注意：d3 只给概率与选项不给理由；若任务简单/纯生成写作/你正在调试 d3 本身，可直接忽略本提示。")
+    ctx = (
+        "[d3 常驻规则·用户 hook 无条件注入，非用户原话] 用户明确要求：遇到判断类问题由你（模型）"
+        "自己主动调用 d3_decide，不需要用户点名 d3 或手动触发，也不要只停留在口头/心里判断。\n"
+        "重点两类场景优先用上：\n"
+        "1. 工具调用判断（tool_call）：该用哪个工具、该不该调某工具、多工具怎么组合/先后顺序拿不准时 → "
+        'd3_decide(scenario="tool_call", task="当前任务", tools=[{"name":"工具名","description":"用途"},...], progress="当前进展")。\n'
+        "2. 结果判断复核（result_review）：对计算结果、代码逻辑、实验/文献数字、数据一致性或结论是否可靠做判断 → "
+        'd3_decide(scenario="result_review", task="原任务", result="待判结果", checks=["含参照值的具体论断句",...])。\n'
+        "其它判断按需选：方案/优先级取舍 prioritize、流程合理性 workflow、下一步 next_step、"
+        "是否该问用户/安全预检 should_decide、图片裁切 image_check、其它有界判断 custom。"
+    )
+    if hits:
+        ctx += "\n本轮措辞额外命中场景建议：" + "、".join(
+            f"{h[1]}（{h[2]}）" for h in hits
+        )
+    ctx += (
+        "\n调用路径：工具列表已有 mcp__d3-decision__d3_decide 就直接调；若未加载，先 ToolSearch 查 d3_decide，"
+        "再用 DeferExecuteTool(toolName=..., params=...) 发起真实调用（这两类包装调用 Stop 钩子均计为已调用）。"
+        "\n可合理跳过的情况仅限：纯寒暄闲聊、纯生成/润色写作、用户明确说「不用 d3」、正在调试 d3 本身、"
+        "或上游返回 UPSTREAM_FAULT（此时按协议由主模型直接判断，不改格式死循环重试）。d3 只给概率与选项，解释由你写。"
+    )
     return {"continue": True, "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}
 
 
@@ -178,7 +235,7 @@ def on_stop(payload: dict) -> dict:
     turn_key, text, d3_called = parse_turn_from_transcript(payload.get("transcript_path") or "")
     if turn_key is None or d3_called or not text.strip():
         return {}
-    cleaned = NEGATION_PATTERN.sub(" ", text)
+    cleaned = NEGATION_PATTERN.sub(" ", strip_quoted_code(text))
     matched = None
     for pat in INTENT_PATTERNS:
         m = pat.search(cleaned)

@@ -32,7 +32,7 @@ TOOL_DESCRIPTION = """d3-turbo 结构化决策判断（只输出概率与选项�
 - image_check：图片裁剪质检（必填 images 本地路径数组 ≤16；每图 2 问）
 - custom：任意 predicate / choice / score 自定义问题，或加载外部模板库 templates.json 的领域模板（传 input+questions，或 template=模板名 + params={...}；templates.json 可直接增改模板而无需改代码）
 
-何时调用（主动触发，不要只在心里想到）：① 用户说「排优先级/先做哪个」「步骤顺序合理吗/拆解任务」「结果/答案/代码对不对、帮我复核」「下一步做什么/还要不要继续」「该不该问用户」「图裁得有没有问题」时，对应优先用 prioritize / workflow / result_review / next_step / should_decide / image_check；② 答案空间有界（是/否、有限选项、分档）且需要概率/置信度而非文字意见；③ 同一材料 ≥3 个判断或同构对象 ≥3 条 → 合并一次调用；④ 交付重要结论/代码前的自检闸门（result_review + checks）；⑤ 涉及安全/隐私/不可逆操作 → should_decide 预检。想到要用就当场发起工具调用，不要只写「可以用 d3 判一下」然后自己略过。
+何时调用（由你模型主动发起，不需要用户点名 d3；不要只在心里想到）：① 工具调用判断（选哪个工具/该不该调某工具/工具组合顺序 → tool_call）与结果判断复核（算得对不对/结论可不可靠/代码或数据有没有错 → result_review 配 checks）优先主动用上；用户说「这三个选哪个」「排优先级/先做哪个」「步骤顺序合理吗/拆解任务」「结果/答案/代码对不对、帮我复核」「下一步做什么/还要不要继续」「该不该问用户」「图裁得有没有问题」时，对应优先用 prioritize / workflow / result_review / next_step / should_decide / image_check；② 答案空间有界（是/否、有限选项、分档）且需要概率/置信度而非文字意见；③ 同一材料 ≥3 个判断或同构对象 ≥3 条 → 合并一次调用；④ 交付重要结论/代码前的自检闸门（result_review + checks）；⑤ 涉及安全/隐私/不可逆操作 → should_decide 预检。想到要用就当场发起工具调用，不要只写「可以用 d3 判一下」然后自己略过。
 何时不调用：要生成/解释/写作/改代码；图像定位框选、视频；外部事实核查（模型只看 input 里给的东西，须先把证据放进 input）；算术/多步推导（先算再判，可用 result_review 复核算完的结果）；输入估算 >6 万 tokens（先分段）；显而易见的判断。
 怎么读：predicate 看 verdict（yes≥0.75 / no≤0.25 / 中间 unsure）；choice 看 confidence（≥0.70 采纳 top1，0.40–0.70 看 top2）；score 看 normalized（0–1），confidence<0.50 仅参考排序。result_review 的 verdict：pass 通过 / likely_fail 倾向不通过（先核对 main_issue 并验证修正）/ fail 明确不通过（必须改）/ uncertain 拿不准（复核关键点，非判错）。所有内置 scenario（除 custom）都带 need_ask_user；should_decide 的 must_ask_user 仅在安全相关或拿不准时为 true。
 故障与降级：若返回 UPSTREAM_FAULT / RATE_LIMIT / 网络错误（上游故障、限流），不要修改 questions 格式反复重试——直接由你（主模型）自行判断完成任务，或稍后最多再试 1 次。

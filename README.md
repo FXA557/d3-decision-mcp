@@ -12,7 +12,7 @@
 
 | 场景 | 典型痛点 | 本工具的解法 |
 |---|---|---|
-| **① Agent「想到但没触发」** | 主模型在思考里说"应该用 d3 判断一下"，最终却没发出工具调用，决策闸门形同虚设 | `UserPromptSubmit` Hook 本地识别意图并注入提醒；`Stop` Hook 检查本轮是否"明说要用 d3 却无 `d3_decide` 调用"，命中则 `exit 2` 把反馈打回给模型 |
+| **① Agent「想到但没触发」** | 主模型在思考里说"应该用 d3 判断一下"，最终却没发出工具调用，决策闸门形同虚设 | `UserPromptSubmit` Hook 默认无条件注入提醒（模型自主调用）；`Stop` Hook 检查本轮是否"明说要用 d3 却无 `d3_decide` 调用"，命中则 `exit 2` 把反馈打回给模型 |
 | **② 主模型自评不可信** | 让同一个模型判断自己的输出是否合格，容易过度自信、漏掉计算/逻辑矛盾 | `result_review(checks=[...])` 把待证伪的**具体假设**逐条送决策模型，输出 `probability` 与 `[必须处理]` 清单 |
 | **③ 高频判断有固定套路** | 文献初筛、实验合理性、代码改动风险、PPT 排版审稿每次都要重写题干 | 8 个内置 `scenario` + `templates.json` 领域模板（`literature_screen` / `experiment_sanity` / `code_change_risk` / `ppt_page_review`），改模板即可扩展，无需改代码 |
 | **④ 决策服务单点故障** | 主网关 404 / 全平台 `unhealthy` 时，任务直接卡死或主模型被迫硬猜 | 主通道出现 `UPSTREAM_FAULT / RATE_LIMIT / INPUT_TOO_LONG` 时生成**一次性审批单**，经用户明确批准后走兼容备用通道；**绝不静默外发** |
@@ -42,7 +42,7 @@
 
 ### 2.2 触发 Hooks（`hooks/d3_hook.py` + `install_hooks.py`）
 
-- `UserPromptSubmit`：本地正则识别决策意图 → 注入 `additionalContext` 提醒调用。
+- `UserPromptSubmit`：默认无条件注入 `additionalContext`，要求模型自主调用 `d3_decide`（重点覆盖工具判断 `tool_call` 与结果复核 `result_review`），正则命中场景作附加提示；设 `D3_HOOK_ALWAYS=0` 退回纯正则模式。
 - `Stop`：只扫描**当前轮**（最后一条 user message 之后）的 transcript，若 assistant 明确说要用 d3 但无 `type="function_call"` 的 `d3_decide` 调用，返回 `exit 2` + stderr 反馈。
 - 防死循环：`stop_hook_active` 保护、每轮本地标记最多触发 1 次、异常一律 fail-open。
 - 运行时开关（变量名以源码读取项为准）：**Hook 停用开关** `=1` 停用；**Hook 模式开关** `=remind` 只记日志不拦截。
@@ -227,7 +227,7 @@ custom 支持 predicate / choice / score 与 templates.json 模板（template + 
 expect 声明的期望被违背时自动进入 flags 与 must_resolve。
 
 ## 触发 Hooks（防止"想到没调"）
-- UserPromptSubmit：本地正则识别决策意图，注入 additionalContext 提醒。
+- UserPromptSubmit：默认无条件注入 additionalContext 要求模型自主调用 d3_decide（D3_HOOK_ALWAYS=0 退回正则模式）。
 - Stop：只扫描当前轮（最后一条 user message 之后）的 transcript；若 assistant 明确说要用 d3，
   却没有 type="function_call" 的 d3_decide 调用，返回 exit 2 + stderr 打回反馈。
 - 防死循环：stop_hook_active 保护、每轮本地标记最多触发 1 次、异常一律 fail-open；

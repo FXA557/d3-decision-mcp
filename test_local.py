@@ -329,8 +329,17 @@ def run_v05_tests():
         out = d3_hook.on_user_prompt({"prompt": "帮我按优先级排一下这些任务先做哪个"})
         ctx = json.dumps(out, ensure_ascii=False)
         check("UserPromptSubmit 命中排序场景并注入 prioritize", "prioritize" in ctx and out.get("hookSpecificOutput", {}).get("hookEventName") == "UserPromptSubmit")
+        os.environ.pop("D3_HOOK_ALWAYS", None)
+        out_default = d3_hook.on_user_prompt({"prompt": "帮我把这句话润色得更通顺一点"})
+        out_ctx = out_default.get("hookSpecificOutput", {}).get("additionalContext", "")
+        check("UserPromptSubmit 默认无条件注入（纯润色也注入且强调模型自主调用）",
+              "tool_call" in out_ctx and "result_review" in out_ctx and "常驻规则" in out_ctx, str(out_default))
+        out_internal = d3_hook.on_user_prompt({"prompt": "继续执行下一步", "is_internal_continuation": True})
+        check("UserPromptSubmit 内部续跑不重复注入", out_internal == {}, str(out_internal))
+        os.environ["D3_HOOK_ALWAYS"] = "0"
         out_none = d3_hook.on_user_prompt({"prompt": "帮我把这句话润色得更通顺一点"})
-        check("UserPromptSubmit 对纯润色请求不误触发", out_none == {}, str(out_none))
+        check("D3_HOOK_ALWAYS=0 退回旧正则模式（纯润色不触发）", out_none == {}, str(out_none))
+        os.environ.pop("D3_HOOK_ALWAYS", None)
 
         # 构造模拟 transcript
         def write_tr(calls, last_text):
